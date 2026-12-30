@@ -6,9 +6,9 @@ Use **10b** to inspect the larger architecture or test it on a high-memory GPU.
 
 [Local setup](#local-setup) · [Google Colab](#google-colab) · [RunPod](#runpod) · [Training options](#training-options) · [Architecture](#architecture)
 
-**Current scope** — One process on one device. Each run initializes fresh weights.
-The loop reports training loss and step time. It does not save checkpoints,
-resume training, or distribute layers across GPUs. Use short runs to verify
+**Current scope** — One process on one device. Use [checkpoints](#checkpoints)
+to save and resume training. The loop reports loss, learning rate and step
+time. It does not distribute layers across GPUs. Use short runs to verify
 your setup before spending GPU time.
 
 | Preset | Parameters | Layers | Width | Query / KV heads | Routed / shared expert width |
@@ -113,7 +113,7 @@ with relative paths and the small training sample. It excludes the virtual
 environment, Git history, Hugging Face credentials and model weights.
 
 ```bash
-python -m zipfile -c DakshAI.zip train.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
+python -m zipfile -c DakshAI.zip train.py checkpoint.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
 ```
 
 Upload the archive only to your own runtime. If using a Git checkout instead,
@@ -127,6 +127,14 @@ python train.py --help
 ```
 
 ## Google Colab
+
+**Recommended for persistent training** — Open [DakshAI_Colab.ipynb](DakshAI_Colab.ipynb)
+in Colab and run the cells in order. The notebook uses Google Drive, CPU and
+SGD. On first use, prepare `fineweb-edu2.pt` using cell 2 below after cloning,
+or upload it into `/content/DakshAI`. It backs up tokens once and mirrors a
+rolling checkpoint every 25 updates. Reuse the same run name to resume.
+Use a single runtime per experiment. See [Google Drive for Colab](#google-drive-for-colab)
+for manual commands.
 
 Open a [Colab notebook](https://colab.research.google.com/) and run each block
 as a separate cell. **Returning to the same runtime with `fineweb-edu2.pt`
@@ -206,8 +214,8 @@ print("Training device", device)
 ```
 
 Look for five finite losses and step times. This configuration completed on
-Colab CPU with 50,000 tokens. Each invocation starts from fresh weights.
-Pulling the latest code does not resume training.
+Colab CPU with 50,000 tokens. Repeating the command resumes the latest
+local save. Append `-fresh` to repeat the test from step 1.
 
 **Optional checks**
 
@@ -236,7 +244,7 @@ python train.py --preset 500m --device cuda --tokens fineweb-edu.pt --steps 2 --
 ```
 
 Only after the smaller test succeeds, check free GPU memory with `nvidia-smi`.
-The 10b model needs about **40 GB** for BF16 weights and full gradients
+With default SGD, the 10b model needs about **40 GB** for BF16 weights and full gradients
 alone. Leave room for activations, logits and CUDA allocations. Memory from
 multiple GPUs is not pooled by this script.
 
@@ -259,7 +267,12 @@ while stopped. Terminate the Pod when you no longer need its files.
 | `--steps` | 1 | Number of optimizer updates. |
 | `--batch-size` | 1 | Independent token windows per update. |
 | `--seq-len` | 8 | Input tokens per window, from 1 to 4,096. |
-| `--lr` | 0.01 | SGD learning rate. |
+| `--optimizer` | `sgd` | Choose `adamw` for adaptive updates. |
+| `--lr` | 0.01 SGD / 0.0003 AdamW | Peak learning rate. |
+| `--weight-decay` | 0 SGD / 0.1 AdamW | AdamW excludes normalization scales and biases. |
+| `--scheduler` | constant SGD / cosine AdamW | Both support linear warmup. |
+| `--warmup-steps` | 10% of steps rounded down for cosine, otherwise 0 | Must be less than total steps. |
+| `--min-lr` | 10% of peak | Final cosine rate, from zero to peak. |
 | `--tokens` | omitted | Path to a flat `torch.long` tensor. Omit for synthetic inputs. |
 | `--inspect` | off | Count parameters and exit. |
 
@@ -271,9 +284,166 @@ document. To prepare more tokens, use a new filename, for example
 
 The trainer samples random contiguous windows of length `seq_len + 1`.
 Targets are shifted one token forward. Each step computes cross-entropy,
-clips gradient norm to 1.0, applies BF16 SGD and updates the routing biases.
+clips gradient norm to 1.0, applies the optimizer and updates the routing biases.
 Short runs check that loss stays finite. A few random windows cannot establish
 a learning trend.
+
+### AdamW with linear warmup and cosine decay
+
+For Colab, run this after the data and device checks above. Check free RAM
+or VRAM first. For a terminal, remove the leading `!`, replace `{device}`
+with `cpu` or `cuda`, and use your local token filename.
+
+```python
+!python train.py --preset 500m --device {device} --tokens fineweb-edu2.pt --steps 100 --seq-len 16 --optimizer adamw --lr 3e-4 --weight-decay 0.1 --scheduler cosine --warmup-steps 10 --min-lr 3e-5
+```
+
+The logged LR is the rate used for that update. In this example it starts
+at 0.00003, reaches 0.0003 on step 10 and returns to 0.00003 on step 100.
+A single-step run uses the peak rate. AdamW uses betas (0.9, 0.95), FP32
+weights and moments, and BF16 autocast on compatible CUDA devices.
+Allow roughly **8 GB for 500m** or **160 GB for 10b** for weights, full
+gradients and moments, plus activations and runtime memory. Use the default
+BF16 SGD on smaller machines. The 80 GB GPU example above applies to SGD only.
+
+## Checkpoints
+
+By default training saves locally every 100 steps and at the end of a run
+or planned pause. The newest three completed directories are retained per
+run. Allow free space for a fourth copy during a save. No cloud account is
+needed. Local Colab files disappear when the temporary runtime is deleted.
+
+```text
+checkpoints/500m-sgd/
+  checkpoint-20261229T150000000000Z-step-000000100/
+    state.ckpt
+    COMPLETE
+```
+
+- Default folders use the preset and optimizer, with a separate `-synthetic`
+  suffix for random inputs. Use `--checkpoint-dir checkpoints/experiment2`
+  for an independent history. Use only one writer per directory.
+- If no checkpoint exists, training starts at step 1. Otherwise it automatically
+  selects the newest completed save by UTC timestamp, verifies its SHA-256
+  checksum and falls back to an older copy on checksum failure. An incompatible
+  configuration or an entirely damaged history stops the run.
+- `--resume path/to/state.ckpt` selects an explicit file instead. A completed
+  directory also works. New saves go to the configured output history.
+- `-fresh` or `--fresh` bypasses loading. New saves still rotate the same
+  three slots. Use a new directory to preserve the previous experiment.
+- For compatibility, `--checkpoint path/to/run.ckpt` selects a single rolling
+  file for loading and saving, without three-copy rotation. `--mirror` uses
+  this separate mode and defaults to `checkpoints/latest.ckpt`.
+
+### Local pause and resume
+
+Run the first command to pause at update 25 of a planned 100. The second
+continues from the saved step through 100. Adjust the token filename as needed.
+
+```bash
+python train.py --device cpu --tokens fineweb-edu.pt --steps 100 --stop-after 25 --save-every 10
+python train.py --device cpu --tokens fineweb-edu.pt --steps 100 --save-every 10
+```
+
+Keep the same total steps (constant LR schedules also allow an increase),
+device type, model, batch size, sequence length,
+optimizer, schedule settings and token contents. For AdamW add `--optimizer adamw`
+to both commands. The checkpoint contains model weights, routing biases,
+optimizer and scheduler state, step number and PyTorch random states.
+It stores a digest of the token IDs. Back up the token file separately.
+Only load trusted checkpoints. A completed run exits when resumed.
+
+### Microsoft OneDrive
+
+**Windows desktop** — Confirm that the OneDrive account shown in File Explorer
+has the intended storage quota. In PowerShell, with OneDrive running:
+
+```powershell
+if (-not $env:OneDrive) { throw "Sign in to OneDrive first" }
+$run = Join-Path $env:OneDrive "DakshAI\run1"
+New-Item -ItemType Directory -Force -Path $run
+python train.py --device cpu --tokens fineweb-edu.pt --steps 100 --seq-len 16 --save-every 25 --checkpoint checkpoints/run1.ckpt --mirror "$run\latest.ckpt"
+```
+
+Append `--resume "$run\latest.ckpt"` to resume from the synced folder.
+The mirror message confirms the local copy. Check OneDrive sync status before
+shutting down. If the quota belongs to a different account, set $run to its
+actual synced folder. Keep a separate copy of the original token file.
+
+**Colab and RunPod** — Use [rclone OneDrive](https://rclone.org/onedrive/)
+with a remote named exactly `onedrive`. On a trusted desktop, install rclone,
+run `rclone config --config dakshai-rclone.conf` outside the repository,
+create a OneDrive remote and authorize the correct Microsoft account.
+Keep this dedicated configuration private. It contains credentials.
+In Colab install rclone with `!apt-get -qq install -y rclone` and upload
+the configuration into the private runtime at `/content/dakshai-rclone.conf`.
+Use only trusted notebooks. Never print the file, commit it or share it.
+
+```python
+%env RCLONE_CONFIG=/content/dakshai-rclone.conf
+!rclone about onedrive:
+```
+
+Verify the quota before training. After the Colab data and device checks:
+
+```python
+!python train.py --device {device} --tokens fineweb-edu2.pt --steps 100 --seq-len 16 --save-every 25 --checkpoint checkpoints/run1.ckpt --mirror onedrive:DakshAI/run1/latest.ckpt
+```
+
+Append `--resume onedrive:DakshAI/run1/latest.ckpt` to read the last uploaded
+step. Restore the same token file and rclone configuration after a runtime
+reset. RunPod uses the same remote syntax with rclone configured in the
+terminal. Downloads need temporary disk space. Avoid multiple writers
+to one remote path. Monitor OneDrive version history and available storage.
+
+### Google Drive for Colab
+
+After cells 1–3, mount Drive and preserve the token file once per experiment.
+Use a new run folder for each experiment.
+
+```python
+from google.colab import drive
+from pathlib import Path
+import shutil
+drive.mount("/content/drive")
+run = Path("/content/drive/MyDrive/DakshAI/run1")
+run.mkdir(parents=True, exist_ok=True)
+if not (run / "tokens.pt").exists():
+    shutil.copyfile("fineweb-edu2.pt", run / "tokens.pt")
+```
+
+```python
+!python train.py --device {device} --tokens fineweb-edu2.pt --steps 100 --seq-len 16 --save-every 25 --checkpoint checkpoints/run1.ckpt --mirror {run}/latest.ckpt
+```
+
+After a runtime reset, run cell 1, remount Drive using the mount cell above,
+then restore the tokens, run cell 3 to select the same device and resume.
+
+```python
+shutil.copyfile(run / "tokens.pt", "fineweb-edu2.pt")
+```
+
+```python
+!python train.py --device {device} --tokens fineweb-edu2.pt --steps 100 --seq-len 16 --save-every 25 --checkpoint checkpoints/run1.ckpt --mirror {run}/latest.ckpt --resume {run}/latest.ckpt
+```
+
+### Amazon S3 for multiple machines
+
+Install `python -m pip install boto3` and configure an AWS role or profile
+with read and write access to a private checkpoint prefix. For multipart
+cleanup allow AbortMultipartUpload. Replace the Drive mirror filename with
+`s3://YOUR-BUCKET/dakshai/run1/latest.ckpt` in both --mirror and --resume.
+Keep --checkpoint on local disk. S3 restores download to temporary storage.
+Use a unique object key per run. Consider bucket versioning with a lifecycle
+rule to expire old versions. Storage and transfer charges may apply.
+
+Mirroring is synchronous. Wait for **Mirrored step** before closing the
+runtime. On a mirror failure the local save remains available and training
+continues with a warning. Resume from the newest successful copy. A mounted
+folder must already exist. Remote copies replace the named destination.
+Allow space for the previous file and the temporary replacement. A 500m
+checkpoint is about 1 GB with SGD or up to 6 GB with AdamW. For 10b the
+corresponding estimates are 20 GB and 120 GB.
 
 ## Troubleshooting
 

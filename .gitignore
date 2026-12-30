@@ -1,2 +1,7 @@
 __pycache__/
 fineweb-edu*.pt
+checkpoints/
+*.ckpt
+*.ckpt.tmp
+rclone.conf*
+DakshAI-Colab.zip

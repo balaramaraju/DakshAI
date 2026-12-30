@@ -3,10 +3,39 @@ import unittest
 
 import torch
 
-from train import PRESETS, build_model, train_step
+from train import PRESETS, build_model, make_optimizer, make_scheduler, train_step
 
 
 class TrainingTests(unittest.TestCase):
+    def test_adamw_warmup_and_decay(self):
+        model = build_model(dict(vocab_size=32, width=16, heads=4, kv_heads=2,
+                                 num_layers=1, num_experts=3), "cpu", torch.float32)
+        opt = make_optimizer(model, "adamw", 0.001, 0.1)
+        self.assertIsInstance(opt, torch.optim.AdamW)
+        for group in opt.param_groups:
+            for p in group["params"]:
+                self.assertEqual(group["weight_decay"], 0.1 if p.ndim >= 2 else 0)
+        schedule = make_scheduler(opt, 4, 2, 0.0001, "cosine")
+        before = model.lm_head.weight.detach().clone()
+        for rate in (0.0005, 0.001, 0.00055, 0.0001):
+            self.assertAlmostEqual(opt.param_groups[0]["lr"], rate)
+            loss = train_step(model, opt, torch.tensor([[1, 2, 3, 4]]))
+            self.assertTrue(math.isfinite(loss))
+            schedule.step()
+        self.assertFalse(torch.equal(before, model.lm_head.weight))
+        self.assertEqual(opt.state[model.lm_head.weight]["step"].item(), 4)
+
+    def test_scheduler_boundaries(self):
+        opt = make_optimizer(torch.nn.Linear(2, 2), "sgd", 0.01, 0)
+        for steps, mode in [(1, "cosine"), (3, "constant")]:
+            scheduler = make_scheduler(opt, steps, 0, 0.001, mode)
+            for _ in range(steps):
+                self.assertEqual(opt.param_groups[0]["lr"], 0.01)
+                opt.step()
+                scheduler.step()
+        with self.assertRaises(ValueError):
+            make_scheduler(opt, 3, 3, 0, "cosine")
+
     def test_sizes(self):
         for key, size in [("500m", 497051904), ("10b", 9980332032)]:
             model = build_model(PRESETS[key], "meta", torch.float32)

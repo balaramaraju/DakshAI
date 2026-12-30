@@ -1,17 +1,55 @@
 """Next-token training on synthetic data or a flat tensor of token IDs."""
 import argparse
+import math
+import hashlib
+from pathlib import Path
 import time
 
 import torch
 from torch.nn import functional as F
 
 from model.lm import PRESETS, build_model
+from checkpoint import CheckpointManager, read_checkpoint, restore_training, save_checkpoint
+
+
+def make_optimizer(model, name, lr, weight_decay):
+    if name == "sgd":
+        return torch.optim.SGD(model.parameters(), lr=lr, weight_decay=weight_decay,
+                               foreach=False)
+    # Exclude RMSNorm scales and any future bias vectors from AdamW decay.
+    groups = [
+        {"params": [p for p in model.parameters() if p.ndim >= 2],
+         "weight_decay": weight_decay},
+        {"params": [p for p in model.parameters() if p.ndim < 2],
+         "weight_decay": 0.0},
+    ]
+    return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), foreach=False)
+
+
+def make_scheduler(optimizer, steps, warmup, minimum, schedule):
+    """LambdaLR initializes index zero before the first optimizer update."""
+    peak = optimizer.param_groups[0]["lr"]
+    if not 0 <= warmup < steps or not 0 <= minimum <= peak:
+        raise ValueError("Require 0 <= warmup < steps and 0 <= min-lr <= lr")
+
+    def factor(index):
+        if index < warmup:
+            return (index + 1) / warmup
+        if schedule == "constant" or steps == 1:
+            return 1.0
+        first_peak = max(0, warmup - 1)
+        progress = min(1.0, (index - first_peak) / (steps - 1 - first_peak))
+        floor = minimum / peak
+        return floor + (1 - floor) * (1 + math.cos(math.pi * progress)) / 2
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
 
 
 def train_step(model, optimizer, batch):
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    logits = model(batch[:, :-1])
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=batch.is_cuda):
+        logits = model(batch[:, :-1])
     loss = F.cross_entropy(logits.float().flatten(0, 1), batch[:, 1:].reshape(-1))
     loss.backward()
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True,
@@ -28,10 +66,49 @@ def main():
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=0.01)
+    parser.add_argument("--optimizer", choices=["sgd", "adamw"], default="sgd")
+    parser.add_argument("--lr", type=float, help="Peak LR (AdamW 3e-4, SGD 0.01)")
+    parser.add_argument("--weight-decay", type=float)
+    parser.add_argument("--scheduler", choices=["constant", "cosine"])
+    parser.add_argument("--warmup-steps", type=int)
+    parser.add_argument("--min-lr", type=float, help="Cosine end rate (default 10%% of peak)")
     parser.add_argument("--tokens", help="torch.save file with 1D long token IDs")
+    parser.add_argument("--checkpoint", type=Path, help="Optional single rolling .ckpt file")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Local history directory (latest three)")
+    parser.add_argument("--save-every", type=int, default=100, help="Save every N updates and at completion")
+    parser.add_argument("--mirror", help="Copy to a file, onedrive:path.ckpt or s3://bucket/key.ckpt")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume", help="Explicit checkpoint file or completed directory")
+    source.add_argument("--fresh", "-fresh", action="store_true", help="Ignore existing checkpoints")
+    parser.add_argument("--stop-after", type=int, help="Pause at this absolute step and save")
     parser.add_argument("--inspect", action="store_true", help="count parameters only")
     args = parser.parse_args()
+    if args.save_every is not None and args.save_every < 1:
+        parser.error("--save-every must be positive")
+    if args.stop_after is not None and not 1 <= args.stop_after <= args.steps:
+        parser.error("--stop-after must be within the planned run")
+    if args.checkpoint_dir and (args.checkpoint or args.mirror):
+        parser.error("--checkpoint-dir uses local history only. Omit --checkpoint and --mirror")
+    if args.mirror:
+        args.checkpoint = args.checkpoint or Path("checkpoints/latest.ckpt")
+    if args.checkpoint:
+        if args.checkpoint.suffix != ".ckpt" or (args.mirror and not args.mirror.endswith(".ckpt")):
+            parser.error("Checkpoint and mirror filenames must end in .ckpt")
+    adam = args.optimizer == "adamw"
+    if args.lr is None:
+        args.lr = 3e-4 if adam else 0.01
+    if args.weight_decay is None:
+        args.weight_decay = 0.1 if adam else 0.0
+    args.scheduler = args.scheduler or ("cosine" if adam else "constant")
+    if args.warmup_steps is None:
+        args.warmup_steps = args.steps // 10 if args.scheduler == "cosine" else 0
+    if args.min_lr is not None and args.scheduler == "constant":
+        parser.error("--min-lr requires --scheduler cosine")
+    if args.min_lr is None:
+        args.min_lr = args.lr * 0.1
+    if not (0 <= args.warmup_steps < args.steps and 0 <= args.min_lr <= args.lr
+            and math.isfinite(args.lr) and 0 <= args.weight_decay < math.inf):
+        parser.error("Check warmup (< steps), min-lr (0..lr) and nonnegative weight decay")
     if min(args.steps, args.batch_size, args.seq_len) < 1 or args.seq_len > 4096 or args.lr <= 0:
         parser.error("Use positive steps, batch size and lr, with sequence length 1..4096")
     config = PRESETS[args.preset]
@@ -47,8 +124,8 @@ def main():
     if device == "cuda":
         if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
             parser.error("CUDA training requires a BF16-capable CUDA setup")
-        if torch.cuda.mem_get_info()[0] < 4 * count:
-            parser.error("Insufficient free GPU memory for dense BF16 weights and gradients")
+        if torch.cuda.mem_get_info()[0] < (16 if adam else 4) * count:
+            parser.error("Insufficient GPU memory for weights, full gradients and optimizer state")
     elif args.preset == "10b" and args.device == "auto":
         parser.error("10b needs a large GPU or explicit --device cpu on a high-memory host")
 
@@ -60,18 +137,70 @@ def main():
             parser.error("Expected a flat torch.long tensor")
         if len(data) <= args.seq_len or data.min() < 0 or data.max() >= vocab:
             parser.error("Check token range and provide at least seq_len + 1 IDs")
-    print(f"device={device} BF16 SGD data={args.tokens or 'synthetic'}", flush=True)
-    model = build_model(config, device, torch.bfloat16)
-    optimizer = torch.optim.SGD(model.parameters(), lr=args.lr, foreach=False)
-    for step in range(1, args.steps + 1):
+    dtype = torch.float32 if adam else torch.bfloat16
+    print(f"device={device} weights={dtype} optimizer={args.optimizer} "
+          f"scheduler={args.scheduler} data={args.tokens or 'synthetic'}", flush=True)
+    settings = {k: getattr(args, k) for k in (
+        "preset", "optimizer", "scheduler", "lr", "min_lr", "weight_decay",
+        "steps", "warmup_steps", "seq_len", "batch_size")}
+    settings.update(config=config, device=device, tokens=None)
+    if data is not None:
+        settings["tokens"] = hashlib.sha256(data.contiguous().numpy()).hexdigest()
+    run = f"{args.preset}-{args.optimizer}" + ("-synthetic" if data is None else "")
+    manager = CheckpointManager(args.checkpoint_dir or Path("checkpoints") / run)
+    verified = False
+    if not args.fresh and not args.resume:
+        if args.checkpoint:
+            if args.checkpoint.is_file():
+                args.resume = str(args.checkpoint)
+        else:
+            latest = manager.latest()
+            if latest:
+                args.resume = str(latest)
+                verified = True
+    start_step = 0
+    if args.resume:
+        state = read_checkpoint(args.resume, settings, verified=verified)
+        start_step = state["step"]
+        print(f"Resuming {args.resume} after step {start_step}", flush=True)
+        if start_step >= args.steps:
+            print("Run already complete")
+            return
+        # Reuse loaded CPU tensors instead of allocating a second full model.
+        model = build_model(config, "meta", dtype)
+        model.load_state_dict(state.pop("model"), assign=True)
+        # Nonpersistent MoE counters are absent from state_dict.
+        for layer in model.backbone.layers:
+            layer.moe.counts = torch.zeros_like(layer.moe.routing_bias, dtype=torch.long)
+        model.to(device)
+    else:
+        print("Starting fresh", flush=True)
+        model = build_model(config, device, dtype)
+    optimizer = make_optimizer(model, args.optimizer, args.lr, args.weight_decay)
+    scheduler = make_scheduler(optimizer, args.steps, args.warmup_steps,
+                               args.min_lr, args.scheduler)
+    if args.resume:
+        restore_training(state, optimizer, scheduler)
+        del state
+    end_step = args.stop_after or args.steps
+    for step in range(start_step + 1, end_step + 1):
         start = time.perf_counter()
         if data is None:
             batch = torch.randint(vocab, (args.batch_size, args.seq_len + 1), device=device)
         else:
             starts = torch.randint(len(data) - args.seq_len, (args.batch_size, 1))
             batch = data[starts + torch.arange(args.seq_len + 1)].to(device)
+        lr = optimizer.param_groups[0]["lr"]
         loss = train_step(model, optimizer, batch)
-        print(f"step={step} loss={loss:.4f} seconds={time.perf_counter()-start:.2f}", flush=True)
+        scheduler.step()
+        print(f"step={step} loss={loss:.4f} lr={lr:.6g} "
+              f"seconds={time.perf_counter()-start:.2f}", flush=True)
+        if step == end_step or step % args.save_every == 0:
+            if args.checkpoint:
+                save_checkpoint(args.checkpoint, args.mirror, model, optimizer,
+                                scheduler, step, settings)
+            else:
+                manager.save(model, optimizer, scheduler, step, settings)
 
 
 if __name__ == "__main__":
