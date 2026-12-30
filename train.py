@@ -2,6 +2,7 @@
 import argparse
 import math
 import hashlib
+import json
 from pathlib import Path
 import time
 
@@ -9,7 +10,26 @@ import torch
 from torch.nn import functional as F
 
 from model.lm import PRESETS, build_model
-from checkpoint import CheckpointManager, read_checkpoint, restore_training, save_checkpoint
+from checkpoint import CheckpointManager, digest, read_checkpoint, restore_training, save_checkpoint
+
+
+def shard_batches(root, manifest, completed, seq_len, batch_size, vocab):
+    for number, entry in enumerate(manifest["files"][completed:], start=completed + 1):
+        path = root / f"shard_{number:05d}.pt"
+        if entry["name"] != path.name or digest(path) != entry["sha256"]:
+            raise ValueError(f"Invalid shard: {path}")
+        tokens = torch.load(path, map_location="cpu", weights_only=True)
+        if (tokens.shape != (manifest["shard_size"] + 1,) or tokens.dtype != torch.long
+                or tokens.min() < 0 or tokens.max() >= vocab):
+            raise ValueError(f"Invalid token data in {path}")
+        print(f"Training shard {number}: {path}", flush=True)
+        full, tail = divmod(len(tokens) - 1, seq_len)
+        for i in range(0, full, batch_size):
+            stop = min(full, i + batch_size)
+            windows = tokens[i * seq_len:stop * seq_len + 1].unfold(0, seq_len + 1, seq_len)
+            yield windows, number, stop == full and not tail
+        if tail:
+            yield tokens[-tail - 1:].unsqueeze(0), number, True
 
 
 def make_optimizer(model, name, lr, weight_decay):
@@ -63,7 +83,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset", choices=PRESETS, default="500m")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-    parser.add_argument("--steps", type=int, default=1)
+    parser.add_argument("--steps", type=int, help="Total steps (default 1, inferred for shards)")
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--optimizer", choices=["sgd", "adamw"], default="sgd")
@@ -73,9 +93,10 @@ def main():
     parser.add_argument("--warmup-steps", type=int)
     parser.add_argument("--min-lr", type=float, help="Cosine end rate (default 10%% of peak)")
     parser.add_argument("--tokens", help="torch.save file with 1D long token IDs")
+    parser.add_argument("--data-dir", type=Path, help="Train sequentially on prepared shards")
     parser.add_argument("--checkpoint", type=Path, help="Optional single rolling .ckpt file")
     parser.add_argument("--checkpoint-dir", type=Path, help="Local history directory (latest three)")
-    parser.add_argument("--save-every", type=int, default=100, help="Save every N updates and at completion")
+    parser.add_argument("--save-every", type=int, help="Save every N updates (default 100, per shard with --data-dir)")
     parser.add_argument("--mirror", help="Copy to a file, onedrive:path.ckpt or s3://bucket/key.ckpt")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--resume", help="Explicit checkpoint file or completed directory")
@@ -83,6 +104,23 @@ def main():
     parser.add_argument("--stop-after", type=int, help="Pause at this absolute step and save")
     parser.add_argument("--inspect", action="store_true", help="count parameters only")
     args = parser.parse_args()
+    manifest = None
+    if args.data_dir:
+        if (args.tokens or args.steps is not None or args.save_every is not None or
+                args.checkpoint or args.mirror or args.stop_after is not None):
+            parser.error("--data-dir uses local history and one pass with a save after each shard. "
+                         "Omit --tokens, --steps, --save-every, --stop-after, --checkpoint and --mirror")
+        if min(args.seq_len, args.batch_size) < 1:
+            parser.error("Use positive sequence length and batch size")
+        manifest = json.loads((args.data_dir / "dataset_state.json").read_text(encoding="utf8"))
+        full, tail = divmod(manifest["shard_size"], args.seq_len)
+        per_shard = (full + args.batch_size - 1) // args.batch_size + bool(tail)
+        args.steps = len(manifest["files"]) * per_shard
+        args.scheduler = args.scheduler or "constant"
+    elif args.steps is None:
+        args.steps = 1
+    if args.save_every is None:
+        args.save_every = 100
     if args.save_every is not None and args.save_every < 1:
         parser.error("--save-every must be positive")
     if args.stop_after is not None and not 1 <= args.stop_after <= args.steps:
@@ -139,7 +177,7 @@ def main():
             parser.error("Check token range and provide at least seq_len + 1 IDs")
     dtype = torch.float32 if adam else torch.bfloat16
     print(f"device={device} weights={dtype} optimizer={args.optimizer} "
-          f"scheduler={args.scheduler} data={args.tokens or 'synthetic'}", flush=True)
+          f"scheduler={args.scheduler} data={args.data_dir or args.tokens or 'synthetic'}", flush=True)
     settings = {k: getattr(args, k) for k in (
         "preset", "optimizer", "scheduler", "lr", "min_lr", "weight_decay",
         "steps", "warmup_steps", "seq_len", "batch_size")}
@@ -147,6 +185,11 @@ def main():
     if data is not None:
         settings["tokens"] = hashlib.sha256(data.contiguous().numpy()).hexdigest()
     run = f"{args.preset}-{args.optimizer}" + ("-synthetic" if data is None else "")
+    completed = 0
+    if manifest:
+        settings["dataset_id"] = manifest["id"]
+        settings["shard_size"] = manifest["shard_size"]
+        run = f"{args.preset}-{args.optimizer}-shards-{manifest['id'][:12]}"
     manager = CheckpointManager(args.checkpoint_dir or Path("checkpoints") / run)
     verified = False
     if not args.fresh and not args.resume:
@@ -162,6 +205,10 @@ def main():
     if args.resume:
         state = read_checkpoint(args.resume, settings, verified=verified)
         start_step = state["step"]
+        if manifest:
+            completed = state["dataset_state"]["last_completed_shard"]
+            if completed * per_shard != start_step:
+                raise ValueError("Inconsistent checkpoint shard progress")
         print(f"Resuming {args.resume} after step {start_step}", flush=True)
         if start_step >= args.steps:
             print("Run already complete")
@@ -183,9 +230,15 @@ def main():
         restore_training(state, optimizer, scheduler)
         del state
     end_step = args.stop_after or args.steps
+    if manifest:
+        batches = shard_batches(args.data_dir, manifest, completed, args.seq_len,
+                                args.batch_size, vocab)
     for step in range(start_step + 1, end_step + 1):
         start = time.perf_counter()
-        if data is None:
+        if manifest:
+            batch, number, last = next(batches)
+            batch = batch.to(device)
+        elif data is None:
             batch = torch.randint(vocab, (args.batch_size, args.seq_len + 1), device=device)
         else:
             starts = torch.randint(len(data) - args.seq_len, (args.batch_size, 1))
@@ -195,7 +248,12 @@ def main():
         scheduler.step()
         print(f"step={step} loss={loss:.4f} lr={lr:.6g} "
               f"seconds={time.perf_counter()-start:.2f}", flush=True)
-        if step == end_step or step % args.save_every == 0:
+        if manifest:
+            if last:
+                progress = dict(dataset_id=manifest["id"], last_completed_shard=number,
+                                next_shard=number + 1, global_step=step)
+                manager.save(model, optimizer, scheduler, step, settings, progress)
+        elif step == end_step or step % args.save_every == 0:
             if args.checkpoint:
                 save_checkpoint(args.checkpoint, args.mirror, model, optimizer,
                                 scheduler, step, settings)

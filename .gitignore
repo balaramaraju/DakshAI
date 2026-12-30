@@ -5,3 +5,5 @@ checkpoints/
 *.ckpt.tmp
 rclone.conf*
 DakshAI-Colab.zip
+data/fineweb-edu/
+shard_*.pt

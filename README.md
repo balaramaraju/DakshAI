@@ -4,7 +4,7 @@ DakshAI trains a decoder-only mixture-of-experts (MoE) language model from
 scratch in PyTorch. Start with **500m** to test the pipeline on a CPU or one GPU.
 Use **10b** to inspect the larger architecture or test it on a high-memory GPU.
 
-[Local setup](#local-setup) · [Google Colab](#google-colab) · [RunPod](#runpod) · [Training options](#training-options) · [Architecture](#architecture)
+[Local setup](#local-setup) · [Sequential shards](#sequential-shards) · [Google Colab](#google-colab) · [RunPod](#runpod) · [Training options](#training-options) · [Architecture](#architecture)
 
 **Current scope** — One process on one device. Use [checkpoints](#checkpoints)
 to save and resume training. The loop reports loss, learning rate and step
@@ -104,6 +104,74 @@ On a compatible NVIDIA GPU, use:
 ```bash
 python train.py --preset 500m --device cuda --tokens fineweb-edu.pt --steps 2 --seq-len 64
 ```
+
+## Sequential shards
+
+Use this mode to train through FineWeb-Edu in order. **If training stops
+during shard 2, rerun the same command. Training restores the model from
+the end of shard 1 and processes shard 2 from its beginning.** It never
+needs to open shard 1 again. With no completed checkpoint, it starts at
+shard 1. The existing `--tokens` mode still samples random windows.
+
+### Prepare and train
+
+After installing the data tools above, run these commands from the project
+root. Each preparation call appends **one** shard. This small CPU example
+creates two shards with 64 prediction targets each. With sequence length
+16 and batch size 1, each shard takes four optimizer steps.
+
+```bash
+python prepare_data.py --offline --shard-size 64
+python prepare_data.py --offline --shard-size 64
+python train.py --preset 500m --device cpu --data-dir data/fineweb-edu --seq-len 16 --batch-size 1
+```
+
+For **Colab**, use the Git checkout, install the data tools and log in as
+described below. Prefix each command with `!` and omit `--offline` to stream
+the dataset. Keep the data and checkpoint folders on persistent storage
+if the runtime may reset. The single-file notebook is a separate workflow.
+
+For a larger experiment use a separate folder and, for example, one million
+targets per shard. Repeat this pair whenever you want to add more data:
+
+```bash
+python prepare_data.py --shard-size 1000000 --output-dir data/fineweb-edu/large
+python train.py --data-dir data/fineweb-edu/large --checkpoint-dir checkpoints/large --seq-len 128 --optimizer adamw
+```
+
+Use the same preparation mode, tokenizer and shard size within a folder.
+The preparer pins the dataset revision and tracks the next source document
+and token position. Each file contains one extra ID so the final target
+becomes the next shard's first input. Training includes a shorter final
+batch or sequence when necessary. Preparation requires enough source data
+for a full shard. If a preparation crash leaves an unlisted file, move it
+aside and rerun preparation. Use one preparer per folder.
+
+### How progress is saved
+
+| Location | Meaning |
+|---|---|
+| `data/fineweb-edu/dataset_state.json` | Preparation cursor, dataset identity and ordered list of shard files with checksums. |
+| `data/fineweb-edu/shard_00001.pt` | First shard of token IDs. |
+| `checkpoints/<run>/checkpoint-*/dataset_state.json` | Human-readable last completed shard, next shard and global step. |
+| `checkpoints/<run>/checkpoint-*/state.ckpt` | Authoritative training progress stored with model, optimizer, scheduler and random state. |
+
+The trainer makes one sequential pass through the shards listed at startup.
+It saves after every completed shard and retains the latest three local
+checkpoints. If all shards are complete, it exits. Append another shard
+and rerun to continue. Preparation can be ahead of training. Keep the
+original manifest, and retain older token files if you might start fresh
+or roll back to an earlier checkpoint.
+
+- Append `-fresh` to start at shard 1. Choose a new `--checkpoint-dir` to
+  keep a separate history. Use `--resume path/to/state.ckpt` to select
+  a specific completed shard. Preserve the batch size and sequence length.
+- Shard mode defaults to a constant learning rate for both SGD and AdamW,
+  so the total training length can grow. Use `--scheduler cosine` only
+  when all shards are prepared before training and the total stays fixed.
+- Omit `--steps`, `--save-every`, `--stop-after`, `--tokens`, `--checkpoint`
+  and `--mirror` in this mode. The shard boundaries determine when to save.
+  Pick a shard size that balances replay time against checkpoint write cost.
 
 ## Package the project for cloud runs
 
@@ -282,7 +350,7 @@ and uses only the Llama 3.2 tokenizer. It inserts BOS (128000) and EOS
 document. To prepare more tokens, use a new filename, for example
 `python prepare_data.py --limit 1000000 --output fineweb-edu-1m.pt`.
 
-The trainer samples random contiguous windows of length `seq_len + 1`.
+With `--tokens`, the trainer samples random contiguous windows of length `seq_len + 1`.
 Targets are shifted one token forward. Each step computes cross-entropy,
 clips gradient norm to 1.0, applies the optimizer and updates the routing biases.
 Short runs check that loss stays finite. A few random windows cannot establish

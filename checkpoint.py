@@ -47,7 +47,7 @@ class CheckpointManager:
             raise ValueError("No valid checkpoint remains. Use --fresh to start over.")
         return None
 
-    def save(self, model, optimizer, scheduler, step, settings):
+    def save(self, model, optimizer, scheduler, step, settings, progress=None):
         self.root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         folder = self.root / f"checkpoint-{stamp}-step-{step:09d}"
@@ -55,8 +55,10 @@ class CheckpointManager:
         try:
             path = tmp / "state.ckpt"
             save_checkpoint(path, None, model, optimizer, scheduler, step, settings,
-                            announce=False)
+                            announce=False, progress=progress)
             meta = dict(step=step, utc=stamp, sha256=digest(path))
+            if progress:
+                (tmp / "dataset_state.json").write_text(json.dumps(progress, indent=2), encoding="utf8")
             (tmp / "COMPLETE").write_text(json.dumps(meta), encoding="utf8")
             tmp.rename(folder)
         finally:
@@ -64,10 +66,11 @@ class CheckpointManager:
                 shutil.rmtree(tmp)
         print(f"Saved step {step} to {folder / 'state.ckpt'}", flush=True)
         for old in self.entries()[3:]:
-            if old == folder or {p.name for p in old.iterdir()} != {"state.ckpt", "COMPLETE"}:
+            if old == folder or {p.name for p in old.iterdir()} - {"state.ckpt", "COMPLETE", "dataset_state.json"}:
                 continue
             (old / "COMPLETE").unlink()
-            (old / "state.ckpt").unlink()
+            (old / "state.ckpt").unlink(missing_ok=True)
+            (old / "dataset_state.json").unlink(missing_ok=True)
             old.rmdir()
 
 
@@ -98,11 +101,14 @@ def onedrive_copy(source, destination):
                     str(destination)], check=True)
 
 
-def save_checkpoint(path, mirror, model, optimizer, scheduler, step, settings, announce=True):
+def save_checkpoint(path, mirror, model, optimizer, scheduler, step, settings, announce=True,
+                    progress=None):
     state = dict(version=1, settings=settings, step=step, model=model.state_dict(),
                  optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
                  cpu_rng=torch.get_rng_state(),
                  cuda_rng=torch.cuda.get_rng_state() if settings["device"] == "cuda" else None)
+    if progress:
+        state["dataset_state"] = progress
     atomic_write(path, lambda tmp: torch.save(state, tmp))
     if announce:
         print(f"Saved step {step} to {path}", flush=True)
