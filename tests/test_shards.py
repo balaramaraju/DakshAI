@@ -13,6 +13,30 @@ from prepare_data import pack_cursor
 
 
 class ShardTests(unittest.TestCase):
+    def test_storage_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "mounted volume"
+            config = dict(vocab_size=32, width=16, heads=4, kv_heads=2,
+                          num_layers=1, num_experts=3)
+            argv = ["train.py", "--storage-root", str(root), "--device", "cpu"]
+            with patch.dict(train.PRESETS, {"500m": config}), patch.object(sys, "argv", argv):
+                with patch("sys.stderr"), self.assertRaises(SystemExit):
+                    train.main()
+                self.assertFalse(root.exists())
+                (root / "data").mkdir(parents=True)
+                path = root / "data/shard_00001.pt"
+                torch.save(torch.arange(9), path)
+                manifest = dict(id="test", shard_size=8, files=[
+                    dict(name=path.name, sha256=digest(path))])
+                (root / "data/dataset_state.json").write_text(json.dumps(manifest))
+                train.main()
+                manager = CheckpointManager(root / "checkpoints")
+                first = manager.latest()
+                self.assertTrue((first.parent / "dataset_state.json").is_file())
+                with patch.object(train, "train_step", side_effect=AssertionError):
+                    train.main()
+                self.assertEqual(manager.latest(), first)
+
     def test_document_cursor(self):
         tokenizer = Mock()
         tokenizer.get_vocab_size.return_value = 128256

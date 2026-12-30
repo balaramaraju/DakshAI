@@ -102,7 +102,14 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--shard-size", type=int, help="Append one shard with N next-token targets")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--storage-root", type=Path,
+                        help="Prepare shards in ROOT/data on a local or mounted filesystem")
     args = parser.parse_args()
+    if args.storage_root is not None:
+        if args.output_dir or args.shard_size is None:
+            parser.error("--storage-root requires --shard-size and replaces --output-dir")
+        args.output_dir = args.storage_root / "data"
+        print(f"Shard directory: {args.output_dir.resolve()}", flush=True)
     if args.shard_size is not None:
         if args.shard_size < 1 or args.output or args.limit is not None:
             parser.error("Use positive --shard-size without --output or --limit")

@@ -94,6 +94,8 @@ def main():
     parser.add_argument("--min-lr", type=float, help="Cosine end rate (default 10%% of peak)")
     parser.add_argument("--tokens", help="torch.save file with 1D long token IDs")
     parser.add_argument("--data-dir", type=Path, help="Train sequentially on prepared shards")
+    parser.add_argument("--storage-root", type=Path,
+                        help="Read ROOT/data and save to ROOT/checkpoints on a local or mounted filesystem")
     parser.add_argument("--checkpoint", type=Path, help="Optional single rolling .ckpt file")
     parser.add_argument("--checkpoint-dir", type=Path, help="Local history directory (latest three)")
     parser.add_argument("--save-every", type=int, help="Save every N updates (default 100, per shard with --data-dir)")
@@ -104,6 +106,12 @@ def main():
     parser.add_argument("--stop-after", type=int, help="Pause at this absolute step and save")
     parser.add_argument("--inspect", action="store_true", help="count parameters only")
     args = parser.parse_args()
+    if args.storage_root is not None:
+        if args.data_dir or args.checkpoint_dir:
+            parser.error("--storage-root replaces --data-dir and --checkpoint-dir")
+        args.data_dir = args.storage_root / "data"
+        args.checkpoint_dir = args.storage_root / "checkpoints"
+        print(f"Storage root: {args.storage_root.resolve()}", flush=True)
     manifest = None
     if args.data_dir:
         if (args.tokens or args.steps is not None or args.save_every is not None or
@@ -112,7 +120,10 @@ def main():
                          "Omit --tokens, --steps, --save-every, --stop-after, --checkpoint and --mirror")
         if min(args.seq_len, args.batch_size) < 1:
             parser.error("Use positive sequence length and batch size")
-        manifest = json.loads((args.data_dir / "dataset_state.json").read_text(encoding="utf8"))
+        manifest_path = args.data_dir / "dataset_state.json"
+        if not manifest_path.is_file():
+            parser.error(f"Missing {manifest_path}. Check the mount and run prepare_data.py --shard-size first.")
+        manifest = json.loads(manifest_path.read_text(encoding="utf8"))
         full, tail = divmod(manifest["shard_size"], args.seq_len)
         per_shard = (full + args.batch_size - 1) // args.batch_size + bool(tail)
         args.steps = len(manifest["files"]) * per_shard

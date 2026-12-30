@@ -129,7 +129,7 @@ python train.py --preset 500m --device cpu --data-dir data/fineweb-edu --seq-len
 For **Colab**, use the Git checkout, install the data tools and log in as
 described below. Prefix each command with `!` and omit `--offline` to stream
 the dataset. Keep the data and checkpoint folders on persistent storage
-if the runtime may reset. The single-file notebook is a separate workflow.
+if the runtime may reset. The Colab notebook below automates this setup.
 
 For a larger experiment use a separate folder and, for example, one million
 targets per shard. Repeat this pair whenever you want to add more data:
@@ -173,6 +173,107 @@ or roll back to an earlier checkpoint.
   and `--mirror` in this mode. The shard boundaries determine when to save.
   Pick a shard size that balances replay time against checkpoint write cost.
 
+## Persistent storage for sequential training
+
+Use **Google Drive on Colab** and a **Network Volume on RunPod**. The
+trainer writes directly to the selected mount. Saves are synchronous.
+No storage credentials, upload daemon or cloud SDK are required in DakshAI.
+Use one writer per dataset and checkpoint directory.
+
+Pass the same `--storage-root` to both scripts. Preparation writes to
+`ROOT/data` and training reads that directory and saves to `ROOT/checkpoints`.
+Use a separate root for each experiment. This option replaces `--output-dir`
+for preparation and both `--data-dir` and `--checkpoint-dir` for training.
+It also works with a local path, including paths with spaces. Check the
+mount first. A directory name alone cannot guarantee persistent storage.
+
+### Colab with Google Drive
+
+Run the clone cell in [Google Colab](#google-colab) and select a trusted
+runtime. Run the dependency install and interactive Hugging Face login
+from cell 2 when preparing new data. Skip the single-file preparation.
+[Mounting Drive](https://research.google.com/colaboratory/faq.html?hl=en)
+lets notebook code access Drive files. Review the code before granting access.
+
+```python
+from google.colab import drive
+drive.mount("/content/drive")
+root = "/content/drive/MyDrive/DakshAI/shards-500m-cpu"
+```
+
+Run the following cell **only to append a shard**. Skip it on restart.
+
+```python
+!python prepare_data.py --shard-size 4096 --storage-root "{root}"
+```
+
+Start or resume with the same command. This example works on a T4 runtime
+by using the CPU. Keep the device type unchanged across restarts.
+
+```python
+!python train.py --preset 500m --device cpu --optimizer sgd --seq-len 16 --storage-root "{root}"
+```
+
+After training finishes, run `drive.flush_and_unmount()` in a separate
+cell. Check the files in Drive before deleting the runtime. On reconnect,
+clone the code, mount Drive, set the same root and rerun training.
+
+### RunPod with a Network Volume
+
+Create a [Network Volume](https://console.runpod.io/user/storage) in a
+datacenter with suitable GPUs. Attach it to a PyTorch GPU Pod. **Confirm
+the volume identity and mount path in the console** before writing data.
+Both a temporary Pod volume disk and a Network Volume can appear at
+`/workspace`. Only the latter of these two survives Pod termination.
+See [RunPod storage types](https://docs.runpod.io/pods/storage/types).
+
+In the Pod terminal, use an ephemeral checkout and keep training data on
+the volume. Adjust the mount path if configured differently.
+
+```bash
+cd /tmp
+git clone https://github.com/balaramaraju/DakshAI.git
+cd DakshAI
+export ROOT=/workspace/DakshAI/shards-500m-cuda
+df -h /workspace
+export HF_HUB_CACHE=/workspace/DakshAI/cache/hub
+```
+
+Only when adding data, install the preparation tools, sign in interactively
+and append a shard. Keep the Hugging Face token outside persistent storage.
+Use a private volume for cached gated files. Skip this block on recovery.
+
+```bash
+python -m pip install datasets huggingface_hub tokenizers pyarrow
+hf auth login
+python prepare_data.py --shard-size 4096 --storage-root "$ROOT"
+hf auth logout
+```
+
+Start or resume on a GPU with native BF16 and FlashAttention support:
+
+```bash
+python train.py --preset 500m --device cuda --optimizer sgd --seq-len 128 --storage-root "$ROOT"
+```
+
+Wait for a completed save before terminating the Pod. For a new Pod,
+attach the **same volume in the same datacenter**, repeat the checkout
+and environment setup, and rerun training. A different compatible CUDA
+GPU can resume the same settings. Never run two trainers against the
+same history. [Network Volume charges](https://docs.runpod.io/storage/network-volumes)
+continue independently of GPU usage. Allow room for four checkpoints
+during rotation, plus shards and caches. Keep an independent backup of
+important runs.
+
+### What persists
+
+Both workflows keep `data/dataset_state.json` and `data/shard_*.pt` under
+the selected root. Each of the three retained checkpoint directories
+contains `state.ckpt`, `dataset_state.json` and `COMPLETE`. An interrupted
+shard restarts from its beginning. If all shards are complete, append
+another one before continuing. Drive and RunPod are separate stores and
+do not sync with one another.
+
 ## Package the project for cloud runs
 
 If the current scripts are only available locally, run this command **from the
@@ -198,11 +299,12 @@ python train.py --help
 
 **Recommended for persistent training** — Open [DakshAI_Colab.ipynb](DakshAI_Colab.ipynb)
 in Colab and run the cells in order. The notebook uses Google Drive, CPU and
-SGD. On first use, prepare `fineweb-edu2.pt` using cell 2 below after cloning,
-or upload it into `/content/DakshAI`. It backs up tokens once and mirrors a
-rolling checkpoint every 25 updates. Reuse the same run name to resume.
-Use a single runtime per experiment. See [Google Drive for Colab](#google-drive-for-colab)
-for manual commands.
+SGD. On first use it prepares one 4,096-target shard. Leave `append_shard`
+false to resume, or set it true once to add more data. The notebook uses
+the same root as the [manual shard commands](#colab-with-google-drive).
+Earlier single-file experiments can use [these commands](#google-drive-for-colab).
+
+### Alternative single-file test
 
 Open a [Colab notebook](https://colab.research.google.com/) and run each block
 as a separate cell. **Returning to the same runtime with `fineweb-edu2.pt`
@@ -330,6 +432,7 @@ while stopped. Terminate the Pod when you no longer need its files.
 
 | Flag | Default | Purpose |
 |---|---|---|
+| `--storage-root` | omitted | Use sequential shards in ROOT/data and three checkpoints in ROOT/checkpoints. |
 | `--preset` | `500m` | Select `500m` or `10b`. |
 | `--device` | `auto` | Prefer CUDA when detected. Specify `cpu` or `cuda` explicitly to override. |
 | `--steps` | 1 | Number of optimizer updates. |
