@@ -128,25 +128,62 @@ python train.py --help
 
 ## Google Colab
 
-1. Open a [new notebook](https://colab.research.google.com/). Select **Runtime → Change runtime type** and choose a GPU if available. [Colab GPU types and runtime limits vary](https://research.google.com/colaboratory/faq.html?hl=en).
-2. In the Files panel, upload `DakshAI.zip` to `/content`. Run the following cells in order. The archive includes the token sample, so no Hugging Face login is needed.
-3. Use the runtime's existing PyTorch installation. Start with 500m.
+Open a [Colab notebook](https://colab.research.google.com/) and run each block
+as a separate cell. **Returning to the same runtime with `fineweb-edu2.pt`
+already prepared? Run cells 1, 3 and 4.** No ZIP upload is required.
 
-**Cell 1 — Extract and check the files**
+### Cell 1 — Clone once or pull the latest code
 
 ```python
-%cd /content
-!python -m zipfile -e DakshAI.zip DakshAI
+from pathlib import Path
+import subprocess
+
+repo = Path("/content/DakshAI")
+if (repo / ".git").is_dir():
+    subprocess.run(["git", "-C", str(repo), "pull", "--ff-only"], check=True)
+elif repo.exists():
+    raise RuntimeError("This folder has no .git directory. Back up your data and rename the folder before cloning.")
+else:
+    subprocess.run(["git", "clone", "https://github.com/balaramaraju/DakshAI.git", str(repo)], check=True)
 %cd /content/DakshAI
+!git log -1 --oneline
 !python train.py --preset 500m --inspect
-!ls -lh fineweb-edu.pt
 ```
 
-**Cell 2 — Choose a supported device**
+Expect `497,051,904 parameters`. Pulling updates the code and leaves your
+ignored token file in place. After a runtime reset, clone again and restore
+the token file to `/content/DakshAI` or run cell 2.
+
+### Cell 2 — Prepare 50,000 tokens on first use
+
+Skip this cell if you already have the file. Request access to
+[Meta Llama 3.2 1B](https://huggingface.co/meta-llama/Llama-3.2-1B) first.
+Enter your [Hugging Face read token](https://huggingface.co/settings/tokens)
+in the hidden login prompt. The script downloads only the tokenizer from
+Meta and streams FineWeb-Edu.
+
+```python
+%pip install -q datasets huggingface_hub tokenizers pyarrow
+from huggingface_hub import login
+
+if not Path("fineweb-edu2.pt").exists():
+    login()
+    !python prepare_data.py --limit 50000 --output fineweb-edu2.pt
+```
+
+### Cell 3 — Verify the tokens and choose the training device
+
+The current CUDA path requires native BF16 and FlashAttention. A Tesla T4
+uses the CPU path automatically in this cell. [GPU availability varies](https://research.google.com/colaboratory/faq.html?hl=en).
 
 ```python
 import torch
 from model import Attention
+
+tokens = torch.load("fineweb-edu2.pt", map_location="cpu", weights_only=True)
+assert tokens.dtype == torch.long and tokens.ndim == 1 and len(tokens) >= 17
+assert 0 <= tokens.min().item() and tokens.max().item() < 128256
+print("Tokens:", len(tokens), "ID range:", tokens.min().item(), tokens.max().item())
 
 device = "cpu"
 if torch.cuda.is_available():
@@ -162,15 +199,22 @@ if torch.cuda.is_available():
 print("Training device", device)
 ```
 
-**Cell 3 — Train for two steps**
+### Cell 4 — Run five training steps
 
 ```python
-!python train.py --preset 500m --device {device} --tokens fineweb-edu.pt --steps 2 --seq-len 8
+!python train.py --preset 500m --device {device} --tokens fineweb-edu2.pt --steps 5 --seq-len 16 --batch-size 1
 ```
 
-If the device is CPU, expect slower steps. If the runtime resets, upload the
-archive again. You can inspect 10b with `!python train.py --preset 10b --inspect`
-without loading its weights.
+Look for five finite losses and step times. This configuration completed on
+Colab CPU with 50,000 tokens. Each invocation starts from fresh weights.
+Pulling the latest code does not resume training.
+
+**Optional checks**
+
+```python
+!python -m unittest discover -s tests -v
+!python train.py --preset 10b --inspect
+```
 
 ## RunPod
 
