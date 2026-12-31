@@ -1,9 +1,6 @@
-from contextlib import nullcontext
-
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
 
 def _rotate(x, cos, sin):
@@ -46,7 +43,6 @@ class Attention(nn.Module):
         cos, sin = phases.cos(), phases.sin()
         q, k = _rotate(q, cos, sin), _rotate(k, cos, sin)
 
-        backend = sdpa_kernel(SDPBackend.FLASH_ATTENTION) if x.is_cuda else nullcontext()
-        with backend:
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        # Let SDPA use its math fallback on GPUs without FlashAttention (e.g. T4).
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
         return self.o_proj(out.transpose(1, 2).reshape(batch, length, width))

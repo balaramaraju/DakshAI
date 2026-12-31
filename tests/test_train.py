@@ -1,12 +1,21 @@
 import math
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from train import PRESETS, build_model, make_optimizer, make_scheduler, train_step
+from train import PRESETS, build_model, make_optimizer, make_scheduler, train_step, weight_dtype
 
 
 class TrainingTests(unittest.TestCase):
+    def test_t4_precision(self):
+        with patch("torch.cuda.is_bf16_supported", return_value=False) as supported:
+            self.assertEqual(weight_dtype("cuda", False), torch.float32)
+            supported.assert_called_once_with(including_emulation=False)
+        with patch("torch.cuda.is_bf16_supported", return_value=True):
+            self.assertEqual(weight_dtype("cuda", False), torch.bfloat16)
+            self.assertEqual(weight_dtype("cuda", True), torch.float32)
+
     def test_adamw_warmup_and_decay(self):
         model = build_model(dict(vocab_size=32, width=16, heads=4, kv_heads=2,
                                  num_layers=1, num_experts=3), "cpu", torch.float32)

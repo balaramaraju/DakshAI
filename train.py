@@ -65,10 +65,20 @@ def make_scheduler(optimizer, steps, warmup, minimum, schedule):
     return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
 
 
+def native_bf16():
+    return torch.cuda.is_bf16_supported(including_emulation=False)
+
+
+def weight_dtype(device, adam):
+    if adam or (device == "cuda" and not native_bf16()):
+        return torch.float32
+    return torch.bfloat16
+
+
 def train_step(model, optimizer, batch):
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=batch.is_cuda):
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=batch.is_cuda and native_bf16()):
         logits = model(batch[:, :-1])
     loss = F.cross_entropy(logits.float().flatten(0, 1), batch[:, 1:].reshape(-1))
     loss.backward()
@@ -175,10 +185,12 @@ def main():
     device = args.device
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA is unavailable")
+    dtype = weight_dtype(device, adam)
     if device == "cuda":
-        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-            parser.error("CUDA training requires a BF16-capable CUDA setup")
-        if torch.cuda.mem_get_info()[0] < (16 if adam else 4) * count:
+        bytes_per_param = 16 if adam else 8 if dtype == torch.float32 else 4
+        if torch.cuda.mem_get_info()[0] < bytes_per_param * count:
             parser.error("Insufficient GPU memory for weights, full gradients and optimizer state")
     elif args.preset == "10b" and args.device == "auto":
         parser.error("10b needs a large GPU or explicit --device cpu on a high-memory host")
@@ -191,7 +203,6 @@ def main():
             parser.error("Expected a flat torch.long tensor")
         if len(data) <= args.seq_len or data.min() < 0 or data.max() >= vocab:
             parser.error("Check token range and provide at least seq_len + 1 IDs")
-    dtype = torch.float32 if adam else torch.bfloat16
     print(f"device={device} weights={dtype} optimizer={args.optimizer} "
           f"scheduler={args.scheduler} data={args.data_dir or args.tokens or 'synthetic'}", flush=True)
     settings = {k: getattr(args, k) for k in (
@@ -235,6 +246,8 @@ def main():
         # Nonpersistent MoE counters are absent from state_dict.
         for layer in model.backbone.layers:
             layer.moe.counts = torch.zeros_like(layer.moe.routing_bias, dtype=torch.long)
+        if dtype == torch.float32:
+            model.float()
         model.to(device)
     else:
         print("Starting fresh", flush=True)

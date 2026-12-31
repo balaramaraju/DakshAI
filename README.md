@@ -250,7 +250,7 @@ python prepare_data.py --shard-size 4096 --storage-root "$ROOT"
 hf auth logout
 ```
 
-Start or resume on a GPU with native BF16 and FlashAttention support:
+Start or resume on a compatible CUDA GPU:
 
 ```bash
 python train.py --preset 500m --device cuda --optimizer sgd --seq-len 128 --storage-root "$ROOT"
@@ -351,8 +351,10 @@ if not Path("fineweb-edu2.pt").exists():
 
 ### Cell 3 — Verify the tokens and choose the training device
 
-The current CUDA path requires native BF16 and FlashAttention. A Tesla T4
-uses the CPU path automatically in this cell. [GPU availability varies](https://research.google.com/colaboratory/faq.html?hl=en).
+CUDA uses BF16 autocast when supported natively. A Tesla T4 uses FP32
+and automatic attention kernel selection. For 500m SGD allow about 4 GB
+for FP32 parameters and full gradients plus activations and temporary buffers.
+Start with short sequences. [GPU availability varies](https://research.google.com/colaboratory/faq.html?hl=en).
 
 ```python
 import torch
@@ -366,14 +368,11 @@ print("Tokens:", len(tokens), "ID range:", tokens.min().item(), tokens.max().ite
 device = "cpu"
 if torch.cuda.is_available():
     print(torch.cuda.get_device_name(0))
-    if torch.cuda.is_bf16_supported(including_emulation=False):
-        try:
-            layer = Attention(768, 12, 3).to("cuda", dtype=torch.bfloat16)
-            layer(torch.randn(1, 8, 768, device="cuda", dtype=torch.bfloat16)).sum().backward()
-            device = "cuda"
-            del layer
-        except RuntimeError as error:
-            print("GPU check failed", error)
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float32
+    layer = Attention(768, 12, 3).to("cuda", dtype=dtype)
+    layer(torch.randn(1, 8, 768, device="cuda", dtype=dtype)).sum().backward()
+    device = "cuda"
+    del layer
 print("Training device", device)
 ```
 
@@ -651,7 +650,7 @@ corresponding estimates are 20 GB and 120 GB.
 | Missing `train.py` | Check your working directory and use the ZIP workflow if the remote branch lacks the scripts. |
 | Hugging Face 401 or 403 | Verify access to the tokenizer repository and sign in with the approved account. |
 | `FileExistsError` during preparation | Reuse the existing token file or choose a new `--output` path. |
-| No available attention kernel | CUDA explicitly requires FlashAttention with BF16 and grouped queries. Try `--device cpu --preset 500m` or switch GPU/runtime. |
+| No available attention kernel | Update both train.py and model/attention.py. Check that PyTorch math SDPA is enabled on older GPUs. |
 | Out of memory | Start with batch size 1 and sequence length 8. If weights alone exceed memory, choose 500m or use `--inspect`. |
 | Invalid token tensor | Use at least `seq_len + 1` IDs in the range 0–128255, stored as a one-dimensional `torch.long` tensor. |
 
