@@ -4,7 +4,7 @@ import math
 import hashlib
 import json
 from pathlib import Path
-import time
+from training_metrics import TrainingMetrics
 
 import torch
 from torch.nn import functional as F
@@ -72,11 +72,11 @@ def train_step(model, optimizer, batch):
         logits = model(batch[:, :-1])
     loss = F.cross_entropy(logits.float().flatten(0, 1), batch[:, 1:].reshape(-1))
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True,
-                                   foreach=False)
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True,
+                                         foreach=False)
     optimizer.step()
     model.backbone.update_bias()
-    return loss.item()
+    return loss.detach(), norm.detach()
 
 
 def main():
@@ -105,7 +105,12 @@ def main():
     source.add_argument("--fresh", "-fresh", action="store_true", help="Ignore existing checkpoints")
     parser.add_argument("--stop-after", type=int, help="Pause at this absolute step and save")
     parser.add_argument("--inspect", action="store_true", help="count parameters only")
+    parser.add_argument("--metrics", choices=["basic", "off"], default="basic")
+    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--metrics-dir", type=Path, help="Override metrics output directory")
     args = parser.parse_args()
+    if args.log_every < 1:
+        parser.error("--log-every must be positive")
     if args.storage_root is not None:
         if args.data_dir or args.checkpoint_dir:
             parser.error("--storage-root replaces --data-dir and --checkpoint-dir")
@@ -244,32 +249,38 @@ def main():
     if manifest:
         batches = shard_batches(args.data_dir, manifest, completed, args.seq_len,
                                 args.batch_size, vocab)
-    for step in range(start_step + 1, end_step + 1):
-        start = time.perf_counter()
-        if manifest:
-            batch, number, last = next(batches)
-            batch = batch.to(device)
-        elif data is None:
-            batch = torch.randint(vocab, (args.batch_size, args.seq_len + 1), device=device)
-        else:
-            starts = torch.randint(len(data) - args.seq_len, (args.batch_size, 1))
-            batch = data[starts + torch.arange(args.seq_len + 1)].to(device)
-        lr = optimizer.param_groups[0]["lr"]
-        loss = train_step(model, optimizer, batch)
-        scheduler.step()
-        print(f"step={step} loss={loss:.4f} lr={lr:.6g} "
-              f"seconds={time.perf_counter()-start:.2f}", flush=True)
-        if manifest:
-            if last:
-                progress = dict(dataset_id=manifest["id"], last_completed_shard=number,
-                                next_shard=number + 1, global_step=step)
-                manager.save(model, optimizer, scheduler, step, settings, progress)
-        elif step == end_step or step % args.save_every == 0:
-            if args.checkpoint:
-                save_checkpoint(args.checkpoint, args.mirror, model, optimizer,
-                                scheduler, step, settings)
+    directory = args.metrics_dir or (args.storage_root / "metrics" if args.storage_root
+                                     else Path("metrics") / run)
+    consumed = completed * manifest["shard_size"] if manifest else start_step * args.batch_size * args.seq_len
+    with TrainingMetrics(directory if args.metrics == "basic" else None, args.log_every,
+                         device, start_step, consumed, args.preset, args.optimizer) as metrics:
+        for step in range(start_step + 1, end_step + 1):
+            metrics.begin()
+            if manifest:
+                batch, number, last = next(batches)
+                batch = batch.to(device)
+            elif data is None:
+                batch = torch.randint(vocab, (args.batch_size, args.seq_len + 1), device=device)
             else:
-                manager.save(model, optimizer, scheduler, step, settings)
+                starts = torch.randint(len(data) - args.seq_len, (args.batch_size, 1))
+                batch = data[starts + torch.arange(args.seq_len + 1)].to(device)
+            lr = optimizer.param_groups[0]["lr"]
+            loss, norm = train_step(model, optimizer, batch)
+            scheduler.step()
+            boundary = last if manifest else (step == end_step or step % args.save_every == 0)
+            metrics.record(step, loss, norm, lr, batch.size(0) * (batch.size(1) - 1),
+                           number if manifest else None, boundary)
+            if manifest:
+                if last:
+                    progress = dict(dataset_id=manifest["id"], last_completed_shard=number,
+                                    next_shard=number + 1, global_step=step)
+                    manager.save(model, optimizer, scheduler, step, settings, progress)
+            elif boundary:
+                if args.checkpoint:
+                    save_checkpoint(args.checkpoint, args.mirror, model, optimizer,
+                                    scheduler, step, settings)
+                else:
+                    manager.save(model, optimizer, scheduler, step, settings)
 
 
 if __name__ == "__main__":

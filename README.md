@@ -65,7 +65,7 @@ which avoids allocating the full weights.
 python train.py --preset 500m --device cpu --steps 2 --seq-len 8
 ```
 
-Expect two lines with finite loss and elapsed seconds. Without `--tokens`
+Expect a summary at step 2 with finite loss and average step time. Without `--tokens`
 the inputs are random. This checks execution only.
 
 ### 3. Train on FineWeb-Edu
@@ -282,7 +282,7 @@ with relative paths and the small training sample. It excludes the virtual
 environment, Git history, Hugging Face credentials and model weights.
 
 ```bash
-python -m zipfile -c DakshAI.zip train.py checkpoint.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
+python -m zipfile -c DakshAI.zip train.py training_metrics.py checkpoint.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
 ```
 
 Upload the archive only to your own runtime. If using a Git checkout instead,
@@ -383,7 +383,7 @@ print("Training device", device)
 !python train.py --preset 500m --device {device} --tokens fineweb-edu2.pt --steps 5 --seq-len 16 --batch-size 1
 ```
 
-Look for five finite losses and step times. This configuration completed on
+Look for a summary at step 5. Add `--log-every 1` for per-step reports. This configuration completed on
 Colab CPU with 50,000 tokens. Repeating the command resumes the latest
 local save. Append `-fresh` to repeat the test from step 1.
 
@@ -427,6 +427,34 @@ Save any logs you want to keep and stop the Pod when finished. A default
 [RunPod volume disk](https://docs.runpod.io/pods/storage/types) persists
 across stops but is deleted on termination. Storage charges may continue
 while stopped. Terminate the Pod when you no longer need its files.
+
+## Training metrics
+
+Basic logging is enabled by default. Use `--log-every 10` to report every
+ten updates or `--log-every 1` for a short Colab test. The trainer also
+reports partial intervals at checkpoint boundaries. Use `--metrics off`
+to disable periodic summaries and metrics files for comparison runs.
+
+Each active training session creates a separate `training-<session>.jsonl`
+under `ROOT/metrics` with `--storage-root`, or `metrics/<run>` otherwise.
+Override either with `--metrics-dir PATH`. Resuming an already completed
+run performs no training and creates no file. Checkpoint rotation leaves
+metrics untouched. Use the session ID and resumed_after field to distinguish
+replayed steps after an interruption.
+
+Each row contains token-weighted mean loss, mean gradient norm before
+clipping, last learning rate, step, shard, interval and cumulative target
+counts, tokens/sec and mean milliseconds per step. Time includes data loading
+and the reporting transfer, excluding checkpoint writes. CPU process RSS
+is in bytes when psutil is installed, otherwise null. CUDA adds allocated,
+reserved and peak allocated bytes since process start. GPU statistics
+are allocator snapshots, not total device usage.
+
+A bounded writer thread flushes JSONL every 30 seconds, at checkpoint
+boundaries and on normal exit. If storage cannot keep up, a warning reports
+dropped rows. A crash can lose the last buffered rows. Device summaries
+transfer once per interval. GPU overhead has not yet been benchmarked.
+The Colab notebook displays the latest log before unmounting Drive.
 
 ## Training options
 

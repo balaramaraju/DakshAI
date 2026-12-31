@@ -19,7 +19,8 @@ class TrainingTests(unittest.TestCase):
         before = model.lm_head.weight.detach().clone()
         for rate in (0.0005, 0.001, 0.00055, 0.0001):
             self.assertAlmostEqual(opt.param_groups[0]["lr"], rate)
-            loss = train_step(model, opt, torch.tensor([[1, 2, 3, 4]]))
+            loss, norm = train_step(model, opt, torch.tensor([[1, 2, 3, 4]]))
+            self.assertTrue(math.isfinite(norm))
             self.assertTrue(math.isfinite(loss))
             schedule.step()
         self.assertFalse(torch.equal(before, model.lm_head.weight))
@@ -47,7 +48,7 @@ class TrainingTests(unittest.TestCase):
         model = build_model(config, "cpu", torch.bfloat16)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
         before = model.lm_head.weight.detach().clone()
-        loss = train_step(model, optimizer, torch.tensor([[1, 2, 3, 4]]))
+        loss, _ = train_step(model, optimizer, torch.tensor([[1, 2, 3, 4]]))
         self.assertTrue(math.isfinite(loss))
         self.assertFalse(torch.equal(before, model.lm_head.weight))
         for block in model.backbone.layers:

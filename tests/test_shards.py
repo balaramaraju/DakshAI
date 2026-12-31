@@ -32,6 +32,9 @@ class ShardTests(unittest.TestCase):
                 train.main()
                 manager = CheckpointManager(root / "checkpoints")
                 first = manager.latest()
+                log, = (root / "metrics").glob("training-*.jsonl")
+                row = json.loads(log.read_text())
+                self.assertEqual((row["shard"], row["total_tokens"]), (1, 8))
                 self.assertTrue((first.parent / "dataset_state.json").is_file())
                 with patch.object(train, "train_step", side_effect=AssertionError):
                     train.main()
@@ -64,6 +67,7 @@ class ShardTests(unittest.TestCase):
                 config = dict(vocab_size=64, width=16, heads=4, kv_heads=2,
                               num_layers=1, num_experts=3)
                 argv = ["train.py", "--data-dir", str(root), "--checkpoint-dir", str(root/name),
+                        "--metrics-dir", str(root / name / "metrics"),
                         "--device", "cpu", "--optimizer", "adamw", "--seq-len", "4",
                         "--batch-size", "2", *flags]
                 with patch.dict(train.PRESETS, {"500m": config}), patch.object(sys, "argv", argv):
@@ -92,6 +96,10 @@ class ShardTests(unittest.TestCase):
             with patch.object(train, "train_step", record):
                 restored = run("partial")
             self.assertEqual(seen, list(range(10, 19)))
+            records = [json.loads(line) for path in (root / "partial/metrics").glob("*.jsonl")
+                       for line in path.read_text().splitlines()]
+            self.assertEqual(sorted(r["total_tokens"] for r in records), [9, 18])
+            self.assertEqual(len({r["session"] for r in records}), 2)
             torch.testing.assert_close(full["model"], restored["model"], atol=0, rtol=0)
             append()
             self.assertEqual(run("partial")["dataset_state"]["last_completed_shard"], 3)

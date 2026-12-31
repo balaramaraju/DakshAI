@@ -24,7 +24,8 @@ class CheckpointTests(unittest.TestCase):
                       num_layers=1, num_experts=3)
         history = not name.endswith(".ckpt")
         argv = ["train.py", "--steps", "4", "--optimizer", "adamw", "--device", "cpu",
-                "--tokens", str(self.tokens), "--checkpoint-dir" if history else "--checkpoint",
+                "--tokens", str(self.tokens), "--metrics-dir", str(self.root / "metrics"),
+                "--checkpoint-dir" if history else "--checkpoint",
                 str(path), *args]
         with patch.dict(train.PRESETS, {"500m": config}), patch.object(sys, "argv", argv):
             train.main()
