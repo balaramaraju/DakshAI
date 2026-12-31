@@ -47,7 +47,7 @@ class CheckpointManager:
             raise ValueError("No valid checkpoint remains. Use --fresh to start over.")
         return None
 
-    def save(self, model, optimizer, scheduler, step, settings, progress=None):
+    def save(self, model, optimizer, scheduler, step, settings, progress=None, scaler=None):
         self.root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         folder = self.root / f"checkpoint-{stamp}-step-{step:09d}"
@@ -55,7 +55,7 @@ class CheckpointManager:
         try:
             path = tmp / "state.ckpt"
             save_checkpoint(path, None, model, optimizer, scheduler, step, settings,
-                            announce=False, progress=progress)
+                            announce=False, progress=progress, scaler=scaler)
             meta = dict(step=step, utc=stamp, sha256=digest(path))
             if progress:
                 (tmp / "dataset_state.json").write_text(json.dumps(progress, indent=2), encoding="utf8")
@@ -102,11 +102,13 @@ def onedrive_copy(source, destination):
 
 
 def save_checkpoint(path, mirror, model, optimizer, scheduler, step, settings, announce=True,
-                    progress=None):
+                    progress=None, scaler=None):
     state = dict(version=1, settings=settings, step=step, model=model.state_dict(),
                  optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
                  cpu_rng=torch.get_rng_state(),
                  cuda_rng=torch.cuda.get_rng_state() if settings["device"] == "cuda" else None)
+    if scaler is not None:
+        state["scaler"] = scaler.state_dict()
     if progress:
         state["dataset_state"] = progress
     atomic_write(path, lambda tmp: torch.save(state, tmp))
@@ -148,6 +150,12 @@ def read_checkpoint(source, settings, *, verified=False):
     if state.get("version") != 1:
         raise ValueError("Unsupported checkpoint version")
     old = state["settings"]
+    if "precision" in settings and "precision" not in old:
+        if old["device"] == "cpu":
+            old["precision"] = "auto"
+        else:
+            old["precision"] = ("bf16" if next(iter(state["model"].values())).dtype == torch.bfloat16
+                                else "fp32")
     changed = sorted(k for k in settings if settings[k] != old.get(k))
     if settings.get("scheduler") == "constant" and settings["steps"] >= old["steps"]:
         if "steps" in changed:
@@ -157,7 +165,9 @@ def read_checkpoint(source, settings, *, verified=False):
     return state
 
 
-def restore_training(state, optimizer, scheduler):
+def restore_training(state, optimizer, scheduler, scaler=None):
+    if scaler is not None:
+        scaler.load_state_dict(state["scaler"])
     optimizer.load_state_dict(state["optimizer"])
     scheduler.load_state_dict(state["scheduler"])
     torch.set_rng_state(state["cpu_rng"])

@@ -69,30 +69,64 @@ def native_bf16():
     return torch.cuda.is_bf16_supported(including_emulation=False)
 
 
-def weight_dtype(device, adam):
-    if adam or (device == "cuda" and not native_bf16()):
+def resolve_precision(device, requested):
+    if requested == "fp16" and device != "cuda":
+        raise ValueError("FP16 requires CUDA")
+    if requested == "bf16" and device == "cuda" and not native_bf16():
+        raise ValueError("This GPU lacks native BF16 support. Use fp16 or fp32.")
+    if requested != "auto":
+        return requested
+    if device == "cuda":
+        return "bf16" if native_bf16() else "fp16"
+    return "auto"
+
+
+def weight_dtype(device, adam, precision="auto"):
+    if adam or precision in ("fp32", "fp16") or (device == "cuda" and not native_bf16()):
         return torch.float32
     return torch.bfloat16
 
 
-def train_step(model, optimizer, batch):
+def train_step(model, optimizer, batch, precision="fp32", scaler=None):
     model.train()
-    optimizer.zero_grad(set_to_none=True)
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=batch.is_cuda and native_bf16()):
-        logits = model(batch[:, :-1])
-    loss = F.cross_entropy(logits.float().flatten(0, 1), batch[:, 1:].reshape(-1))
-    loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True,
-                                         foreach=False)
-    optimizer.step()
-    model.backbone.update_bias()
-    return loss.detach(), norm.detach()
+    amp_dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+    for attempt in range(9):
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(batch.device.type, dtype=amp_dtype, enabled=precision in ("fp16", "bf16")):
+            logits = model(batch[:, :-1])
+        loss = F.cross_entropy(logits.float().flatten(0, 1), batch[:, 1:].reshape(-1))
+        del logits
+        if scaler is None:
+            loss.backward()
+        else:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0,
+                                             error_if_nonfinite=scaler is None, foreach=False)
+        if scaler is None:
+            optimizer.step()
+        else:
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite FP16 loss. Retry in FP32.")
+            if not torch.isfinite(norm):
+                # Retry the same targets without advancing the router or LR schedule.
+                for layer in model.backbone.layers:
+                    layer.moe.counts.zero_()
+                scaler.update(new_scale=scaler.get_scale() * scaler.get_backoff_factor())
+                print(f"Gradient overflow, retry {attempt+1}, scale={scaler.get_scale()}", flush=True)
+                continue
+            scaler.step(optimizer)
+            scaler.update()
+        model.backbone.update_bias()
+        return loss.detach(), norm.detach()
+    raise FloatingPointError("Repeated FP16 overflow. Retry in FP32.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset", choices=PRESETS, default="500m")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
     parser.add_argument("--steps", type=int, help="Total steps (default 1, inferred for shards)")
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -187,7 +221,12 @@ def main():
         device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable")
-    dtype = weight_dtype(device, adam)
+    try:
+        precision = resolve_precision(device, args.precision)
+    except ValueError as error:
+        parser.error(str(error))
+    dtype = weight_dtype(device, adam, precision)
+    scaler = torch.amp.GradScaler("cuda", init_scale=4096) if precision == "fp16" else None
     if device == "cuda":
         bytes_per_param = 16 if adam else 8 if dtype == torch.float32 else 4
         if torch.cuda.mem_get_info()[0] < bytes_per_param * count:
@@ -203,12 +242,13 @@ def main():
             parser.error("Expected a flat torch.long tensor")
         if len(data) <= args.seq_len or data.min() < 0 or data.max() >= vocab:
             parser.error("Check token range and provide at least seq_len + 1 IDs")
-    print(f"device={device} weights={dtype} optimizer={args.optimizer} "
+    print(f"device={device} weights={dtype} precision={precision} optimizer={args.optimizer} "
           f"scheduler={args.scheduler} data={args.data_dir or args.tokens or 'synthetic'}", flush=True)
     settings = {k: getattr(args, k) for k in (
         "preset", "optimizer", "scheduler", "lr", "min_lr", "weight_decay",
         "steps", "warmup_steps", "seq_len", "batch_size")}
     settings.update(config=config, device=device, tokens=None)
+    settings["precision"] = precision
     if data is not None:
         settings["tokens"] = hashlib.sha256(data.contiguous().numpy()).hexdigest()
     run = f"{args.preset}-{args.optimizer}" + ("-synthetic" if data is None else "")
@@ -256,7 +296,7 @@ def main():
     scheduler = make_scheduler(optimizer, args.steps, args.warmup_steps,
                                args.min_lr, args.scheduler)
     if args.resume:
-        restore_training(state, optimizer, scheduler)
+        restore_training(state, optimizer, scheduler, scaler)
         del state
     end_step = args.stop_after or args.steps
     if manifest:
@@ -267,6 +307,7 @@ def main():
     consumed = completed * manifest["shard_size"] if manifest else start_step * args.batch_size * args.seq_len
     with TrainingMetrics(directory if args.metrics == "basic" else None, args.log_every,
                          device, start_step, consumed, args.preset, args.optimizer) as metrics:
+        metrics.info["precision"] = precision
         for step in range(start_step + 1, end_step + 1):
             metrics.begin()
             if manifest:
@@ -278,7 +319,7 @@ def main():
                 starts = torch.randint(len(data) - args.seq_len, (args.batch_size, 1))
                 batch = data[starts + torch.arange(args.seq_len + 1)].to(device)
             lr = optimizer.param_groups[0]["lr"]
-            loss, norm = train_step(model, optimizer, batch)
+            loss, norm = train_step(model, optimizer, batch, precision, scaler)
             scheduler.step()
             boundary = last if manifest else (step == end_step or step % args.save_every == 0)
             metrics.record(step, loss, norm, lr, batch.size(0) * (batch.size(1) - 1),
@@ -287,13 +328,13 @@ def main():
                 if last:
                     progress = dict(dataset_id=manifest["id"], last_completed_shard=number,
                                     next_shard=number + 1, global_step=step)
-                    manager.save(model, optimizer, scheduler, step, settings, progress)
+                    manager.save(model, optimizer, scheduler, step, settings, progress, scaler=scaler)
             elif boundary:
                 if args.checkpoint:
                     save_checkpoint(args.checkpoint, args.mirror, model, optimizer,
-                                    scheduler, step, settings)
+                                    scheduler, step, settings, scaler=scaler)
                 else:
-                    manager.save(model, optimizer, scheduler, step, settings)
+                    manager.save(model, optimizer, scheduler, step, settings, scaler=scaler)
 
 
 if __name__ == "__main__":

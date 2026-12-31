@@ -79,11 +79,11 @@ class ShardTests(unittest.TestCase):
             full = run("full")
             original = train.train_step
             seen = []
-            def record(model, optimizer, batch):
+            def record(model, optimizer, batch, *args):
                 seen.extend(batch[:, 1:].flatten().tolist())
                 if len(seen) == 18:
                     raise InterruptedError
-                return original(model, optimizer, batch)
+                return original(model, optimizer, batch, *args)
 
             with patch.object(train, "train_step", record), self.assertRaises(InterruptedError):
                 run("partial")

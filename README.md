@@ -282,7 +282,7 @@ with relative paths and the small training sample. It excludes the virtual
 environment, Git history, Hugging Face credentials and model weights.
 
 ```bash
-python -m zipfile -c DakshAI.zip train.py training_metrics.py checkpoint.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
+python -m zipfile -c DakshAI.zip train.py benchmark_precision.py training_metrics.py checkpoint.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
 ```
 
 Upload the archive only to your own runtime. If using a Git checkout instead,
@@ -351,7 +351,7 @@ if not Path("fineweb-edu2.pt").exists():
 
 ### Cell 3 — Verify the tokens and choose the training device
 
-CUDA uses BF16 autocast when supported natively. A Tesla T4 uses FP32
+CUDA uses BF16 autocast when supported natively. A Tesla T4 uses FP16 mixed precision
 and automatic attention kernel selection. For 500m SGD allow about 4 GB
 for FP32 parameters and full gradients plus activations and temporary buffers.
 Start with short sequences. [GPU availability varies](https://research.google.com/colaboratory/faq.html?hl=en).
@@ -426,6 +426,32 @@ Save any logs you want to keep and stop the Pod when finished. A default
 [RunPod volume disk](https://docs.runpod.io/pods/storage/types) persists
 across stops but is deleted on termination. Storage charges may continue
 while stopped. Terminate the Pod when you no longer need its files.
+
+## FP16 comparison on Tesla T4
+
+Use the existing benchmark root containing one 262,144-target shard.
+Do not run preparation again. In a CUDA runtime, run from the checkout:
+
+```python
+!python benchmark_precision.py --storage-root "/content/drive/MyDrive/DakshAI/benchmark-large"
+```
+
+Four fresh processes compare FP32 and FP16 at batches 8 and 16 with SGD,
+sequence length 128 and the same seed. Each run writes only temporary
+checkpoints. See `precision-tests/<id>/report.json` and per-run logs under
+the root. Throughput excludes five warmup steps and checkpoint I/O. Peak
+allocated memory includes warmup. FP16 goals are 4,000 and 5,000 tokens/s
+respectively, under 7 GiB allocated at batch 16 and zero overflow retries.
+These are experimental targets. Inspect loss and gradient logs as well.
+
+For ordinary training use `--precision auto|fp32|fp16|bf16`. Auto keeps
+the existing CPU behavior and selects native BF16 or FP16 on CUDA. FP16
+uses FP32 master weights, FP32 cross-entropy and dynamic gradient scaling.
+Gradients are unscaled before clipping. Overflow retries the same batch
+with a reduced scale. Checkpoints include precision and scaler state.
+Use `--precision fp32` for previous T4 checkpoints. Keep separate checkpoint
+directories when comparing precisions. A prior BF16 AdamW checkpoint lacks
+precision metadata and is treated as FP32 because it stores FP32 weights.
 
 ## Training metrics
 
