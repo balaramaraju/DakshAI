@@ -105,6 +105,63 @@ On a compatible NVIDIA GPU, use:
 python train.py --preset 500m --device cuda --tokens fineweb-edu.pt --steps 2 --seq-len 64
 ```
 
+## Validation, gradient accumulation and text generation
+
+Use a **new storage root** for the first validation run. The example below
+assumes a Colab T4 runtime, mounted Drive, an authenticated Hugging Face
+session and the current checkout. It uses a small dataset to test execution.
+For a terminal remove the notebook prefixes and substitute a real folder.
+
+```python
+ROOT = "/content/drive/MyDrive/DakshAI/pilot-eval-01"
+!python prepare_data.py --storage-root "{ROOT}" --shard-size 16384 --validation-size 2048
+```
+
+Run preparation once. The preparer hashes each stripped document's text
+before tokenization. Approximately 1 in 200 documents is eligible for
+validation. All such documents are excluded from training, including exact
+text duplicates. The first 2,048 held-out targets go into a fixed
+`data/validation.pt` file, with a checksum in `data/dataset_state.json`.
+This split does not detect paraphrases or near duplicates. Repeat preparation
+to append training shards only. The split remains active even if you omit
+`--validation-size` on later calls. It cannot be retrofitted to trained shards.
+
+```python
+!python train.py --storage-root "{ROOT}" --device cuda --precision fp16 --preset 500m --optimizer sgd --seq-len 128 --batch-size 4 --grad-accum-steps 4 --eval-every 4 --eval-batches 4 --sample-every 8 --max-new-tokens 16 --log-every 1
+```
+
+Expect 32 microbatches, 8 optimizer updates, 2 evaluations and a checkpoint.
+For CPU testing replace `--device cuda --precision fp16` with `--device cpu`.
+The effective target count for a full update is batch size × sequence length
+× accumulation steps. Here it is 2,048. A short group at a shard boundary
+gets its own update. Loss is weighted by actual targets. Clipping, optimizer,
+scheduler and routing bias updates occur once per successful group. FP16
+overflow replays the whole group. Keep the same accumulation setting when
+resuming. Older checkpoints default to one microbatch per update.
+
+Validation runs on a fixed prefix with no gradients or routing updates.
+Perplexity is exp(mean cross-entropy per target). Compare runs on the same
+held-out set and context length. Both evaluation and sampling are opt-in
+and also run at the last update when enabled. Their intervals count optimizer
+updates. See `metrics/validation-*.jsonl` and `metrics/samples-*.jsonl`.
+The regular training log includes the cumulative microstep. Repeat
+`--sample-prompt "Your prompt"` to replace the default prompts. For
+single-file training, supply an independently held-out flat long tensor via
+`--validation-tokens PATH --eval-every 100`. Ensure it contains unseen data.
+
+### Generate from the latest checkpoint
+
+```python
+!python generate.py --storage-root "{ROOT}" --device cuda --prompt "The solar system consists of" --max-new-tokens 32 --greedy
+```
+
+Use `--checkpoint PATH` instead of `--storage-root` for a specific checkpoint
+file or completed folder. Remove `--greedy` for sampling with defaults
+`--seed 42 --temperature 0.8 --top-k 50 --top-p 0.9`. The prompt and output
+must fit the context window. Use `--offline` for cached tokenizer access
+in preparation, sampling and generation. Generation recomputes the prefix
+each token. Expect incoherent output from a short smoke test.
+
 ## Sequential shards
 
 Use this mode to train through FineWeb-Edu in order. **If training stops
@@ -282,7 +339,7 @@ with relative paths and the small training sample. It excludes the virtual
 environment, Git history, Hugging Face credentials and model weights.
 
 ```bash
-python -m zipfile -c DakshAI.zip train.py benchmark_precision.py training_metrics.py checkpoint.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
+python -m zipfile -c DakshAI.zip train.py evaluation.py generate.py benchmark_precision.py training_metrics.py checkpoint.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
 ```
 
 Upload the archive only to your own runtime. If using a Git checkout instead,
@@ -489,7 +546,11 @@ The Colab notebook displays the latest log before unmounting Drive.
 | `--preset` | `500m` | Select `500m` or `10b`. |
 | `--device` | `auto` | Prefer CUDA when detected. Specify `cpu` or `cuda` explicitly to override. |
 | `--steps` | 1 | Number of optimizer updates. |
-| `--batch-size` | 1 | Independent token windows per update. |
+| `--batch-size` | 1 | Token windows per microbatch. |
+| `--grad-accum-steps` | 1 | Microbatches per optimizer update, capped at each shard boundary. |
+| `--eval-every` | 0 | Evaluate every N updates and at the end when enabled. |
+| `--eval-batches` | 20 | Maximum validation batches per evaluation. |
+| `--sample-every` | 0 | Generate fixed-prompt samples every N updates and at the end when enabled. |
 | `--seq-len` | 8 | Input tokens per window, from 1 to 4,096. |
 | `--optimizer` | `sgd` | Choose `adamw` for adaptive updates. |
 | `--lr` | 0.01 SGD / 0.0003 AdamW | Peak learning rate. |

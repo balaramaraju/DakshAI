@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 from training_metrics import TrainingMetrics
+from evaluation import generate, load_tokenizer, validate
 
 import torch
 from torch.nn import functional as F
@@ -89,17 +90,21 @@ def weight_dtype(device, adam, precision="auto"):
 
 def train_step(model, optimizer, batch, precision="fp32", scaler=None):
     model.train()
+    group = [batch] if isinstance(batch, torch.Tensor) else batch
+    targets = sum(b.size(0) * (b.size(1) - 1) for b in group)
     amp_dtype = torch.float16 if precision == "fp16" else torch.bfloat16
     for attempt in range(9):
         optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(batch.device.type, dtype=amp_dtype, enabled=precision in ("fp16", "bf16")):
-            logits = model(batch[:, :-1])
-        loss = F.cross_entropy(logits.float().flatten(0, 1), batch[:, 1:].reshape(-1))
-        del logits
-        if scaler is None:
-            loss.backward()
-        else:
-            scaler.scale(loss).backward()
+        loss = 0
+        for micro in group:
+            with torch.autocast(micro.device.type, dtype=amp_dtype, enabled=precision in ("fp16", "bf16")):
+                logits = model(micro[:, :-1])
+            part = F.cross_entropy(logits.float().flatten(0, 1), micro[:, 1:].reshape(-1),
+                                   reduction="sum") / targets
+            del logits
+            loss = loss + part.detach()
+            (part if scaler is None else scaler.scale(part)).backward()
+        if scaler is not None:
             scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0,
                                              error_if_nonfinite=scaler is None, foreach=False)
@@ -130,6 +135,14 @@ def main():
     parser.add_argument("--steps", type=int, help="Total steps (default 1, inferred for shards)")
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--eval-every", type=int, default=0)
+    parser.add_argument("--eval-batches", type=int, default=20)
+    parser.add_argument("--validation-tokens", type=Path)
+    parser.add_argument("--sample-every", type=int, default=0)
+    parser.add_argument("--sample-prompt", action="append")
+    parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--offline", action="store_true", help="Load cached tokenizer for samples")
     parser.add_argument("--optimizer", choices=["sgd", "adamw"], default="sgd")
     parser.add_argument("--lr", type=float, help="Peak LR (AdamW 3e-4, SGD 0.01)")
     parser.add_argument("--weight-decay", type=float)
@@ -153,6 +166,10 @@ def main():
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--metrics-dir", type=Path, help="Override metrics output directory")
     args = parser.parse_args()
+    if min(args.grad_accum_steps, args.eval_batches, args.max_new_tokens) < 1 or min(args.eval_every, args.sample_every) < 0:
+        parser.error("Use positive counts and nonnegative evaluation/sample intervals")
+    if args.validation_tokens and not args.eval_every:
+        parser.error("--validation-tokens requires --eval-every")
     if args.log_every < 1:
         parser.error("--log-every must be positive")
     if args.storage_root is not None:
@@ -174,7 +191,8 @@ def main():
             parser.error(f"Missing {manifest_path}. Check the mount and run prepare_data.py --shard-size first.")
         manifest = json.loads(manifest_path.read_text(encoding="utf8"))
         full, tail = divmod(manifest["shard_size"], args.seq_len)
-        per_shard = (full + args.batch_size - 1) // args.batch_size + bool(tail)
+        micro_per_shard = (full + args.batch_size - 1) // args.batch_size + bool(tail)
+        per_shard = math.ceil(micro_per_shard / args.grad_accum_steps)
         args.steps = len(manifest["files"]) * per_shard
         args.scheduler = args.scheduler or "constant"
     elif args.steps is None:
@@ -235,6 +253,25 @@ def main():
         parser.error("10b needs a large GPU or explicit --device cpu on a high-memory host")
 
     vocab = config["vocab_size"]
+    validation = None
+    if args.eval_every:
+        val_path = args.validation_tokens
+        if manifest and "validation" in manifest:
+            if val_path:
+                parser.error("This dataset already has a fixed validation split")
+            val_path = args.data_dir / "validation.pt"
+            if digest(val_path) != manifest["validation"]["sha256"]:
+                parser.error("Validation checksum mismatch")
+        if not val_path:
+            parser.error("Prepare a new root with --validation-size or provide --validation-tokens")
+        if (args.tokens and val_path.resolve() == Path(args.tokens).resolve()) or (
+                manifest and any(val_path.resolve() == (args.data_dir / f["name"]).resolve()
+                                 for f in manifest["files"])):
+            parser.error("Validation file must be separate from training data")
+        validation = torch.load(val_path, map_location="cpu", weights_only=True)
+        if (validation.ndim != 1 or validation.dtype != torch.long or len(validation) < 2
+                or validation.min() < 0 or validation.max() >= vocab):
+            parser.error("Invalid validation tokens")
     data = None
     if args.tokens:
         data = torch.load(args.tokens, map_location="cpu", weights_only=True)
@@ -246,7 +283,7 @@ def main():
           f"scheduler={args.scheduler} data={args.data_dir or args.tokens or 'synthetic'}", flush=True)
     settings = {k: getattr(args, k) for k in (
         "preset", "optimizer", "scheduler", "lr", "min_lr", "weight_decay",
-        "steps", "warmup_steps", "seq_len", "batch_size")}
+        "steps", "warmup_steps", "seq_len", "batch_size", "grad_accum_steps")}
     settings.update(config=config, device=device, tokens=None)
     settings["precision"] = precision
     if data is not None:
@@ -255,6 +292,8 @@ def main():
     completed = 0
     if manifest:
         settings["dataset_id"] = manifest["id"]
+        if manifest.get("tokenizer_hash"):
+            settings["tokenizer_hash"] = manifest["tokenizer_hash"]
         settings["shard_size"] = manifest["shard_size"]
         run = f"{args.preset}-{args.optimizer}-shards-{manifest['id'][:12]}"
     manager = CheckpointManager(args.checkpoint_dir or Path("checkpoints") / run)
@@ -304,26 +343,44 @@ def main():
                                 args.batch_size, vocab)
     directory = args.metrics_dir or (args.storage_root / "metrics" if args.storage_root
                                      else Path("metrics") / run)
-    consumed = completed * manifest["shard_size"] if manifest else start_step * args.batch_size * args.seq_len
+    tokenizer = load_tokenizer(args.offline, settings.get("tokenizer_hash")) if args.sample_every else None
+    consumed = (completed * manifest["shard_size"] if manifest else
+                start_step * args.batch_size * args.seq_len * args.grad_accum_steps)
     with TrainingMetrics(directory if args.metrics == "basic" else None, args.log_every,
                          device, start_step, consumed, args.preset, args.optimizer) as metrics:
         metrics.info["precision"] = precision
+        metrics.info["grad_accum_steps"] = args.grad_accum_steps
+        micro_step = completed * micro_per_shard if manifest else start_step * args.grad_accum_steps
+        def log_result(kind, result):
+            directory.mkdir(parents=True, exist_ok=True)
+            with (directory / f"{kind}-{metrics.info['session']}.jsonl").open("a", encoding="utf8") as out:
+                print(json.dumps(dict(step=step, **result)), file=out)
+            print(f"{kind} step={step} {json.dumps(result)}", flush=True)
+
         for step in range(start_step + 1, end_step + 1):
             metrics.begin()
-            if manifest:
-                batch, number, last = next(batches)
-                batch = batch.to(device)
-            elif data is None:
-                batch = torch.randint(vocab, (args.batch_size, args.seq_len + 1), device=device)
-            else:
-                starts = torch.randint(len(data) - args.seq_len, (args.batch_size, 1))
-                batch = data[starts + torch.arange(args.seq_len + 1)].to(device)
+            group = []
+            for _ in range(args.grad_accum_steps):
+                if manifest:
+                    batch, number, last = next(batches)
+                elif data is None:
+                    batch = torch.randint(vocab, (args.batch_size, args.seq_len + 1), device=device)
+                else:
+                    starts = torch.randint(len(data) - args.seq_len, (args.batch_size, 1))
+                    batch = data[starts + torch.arange(args.seq_len + 1)]
+                group.append(batch.to(device))
+                if manifest and last:
+                    break
             lr = optimizer.param_groups[0]["lr"]
-            loss, norm = train_step(model, optimizer, batch, precision, scaler)
+            loss, norm = train_step(model, optimizer, group[0] if len(group) == 1 else group, precision, scaler)
             scheduler.step()
+            micro_step += len(group)
+            metrics.info["micro_step"] = micro_step
             boundary = last if manifest else (step == end_step or step % args.save_every == 0)
-            metrics.record(step, loss, norm, lr, batch.size(0) * (batch.size(1) - 1),
-                           number if manifest else None, boundary)
+            evaluate = args.eval_every and (step % args.eval_every == 0 or step == end_step)
+            sample = args.sample_every and (step % args.sample_every == 0 or step == end_step)
+            metrics.record(step, loss, norm, lr, sum(b.size(0)*(b.size(1)-1) for b in group),
+                           number if manifest else None, bool(boundary or evaluate or sample))
             if manifest:
                 if last:
                     progress = dict(dataset_id=manifest["id"], last_completed_shard=number,
@@ -335,6 +392,14 @@ def main():
                                     scheduler, step, settings, scaler=scaler)
                 else:
                     manager.save(model, optimizer, scheduler, step, settings, scaler=scaler)
+            if evaluate:
+                log_result("validation", validate(model, validation, args.seq_len, args.batch_size,
+                                                  args.eval_batches, precision))
+            if sample:
+                for prompt in args.sample_prompt or ["The solar system consists of", "Water is important because"]:
+                    text = generate(model, tokenizer, prompt, max_new_tokens=args.max_new_tokens,
+                                    greedy=True, precision=precision)
+                    log_result("samples", dict(prompt=prompt, text=text))
 
 
 if __name__ == "__main__":

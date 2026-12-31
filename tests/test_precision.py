@@ -50,7 +50,7 @@ class PrecisionTests(unittest.TestCase):
             hook.remove()
             return torch.full_like(g, float("inf"))
         with patch.object(opt, "step", wraps=opt.step) as update:
-            loss, norm = train_step(model, opt, batch, "fp16", scaler)
+            loss, norm = train_step(model, opt, [batch, batch[:, :2]], "fp16", scaler)
             self.assertEqual(update.call_count, 1)
         self.assertTrue(torch.isfinite(loss) and torch.isfinite(norm))
         self.assertEqual(scaler.get_scale(), 16)

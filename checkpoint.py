@@ -150,13 +150,15 @@ def read_checkpoint(source, settings, *, verified=False):
     if state.get("version") != 1:
         raise ValueError("Unsupported checkpoint version")
     old = state["settings"]
+    old.setdefault("grad_accum_steps", 1)
     if "precision" in settings and "precision" not in old:
         if old["device"] == "cpu":
             old["precision"] = "auto"
         else:
             old["precision"] = ("bf16" if next(iter(state["model"].values())).dtype == torch.bfloat16
                                 else "fp32")
-    changed = sorted(k for k in settings if settings[k] != old.get(k))
+    changed = sorted(k for k in settings if settings[k] != old.get(k)
+                     and not (k == "tokenizer_hash" and k not in old))
     if settings.get("scheduler") == "constant" and settings["steps"] >= old["steps"]:
         if "steps" in changed:
             changed.remove("steps")

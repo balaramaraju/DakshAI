@@ -7,5 +7,8 @@ rclone.conf*
 DakshAI-Colab.zip
 data/fineweb-edu/
 shard_*.pt
+validation.pt
+validation-*.jsonl
+samples-*.jsonl
 dataset_state.json
 training-*.jsonl

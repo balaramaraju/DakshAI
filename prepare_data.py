@@ -1,5 +1,6 @@
 """Pack Hugging Face FineWeb-Edu sample-10BT documents into Llama 3 token IDs."""
 import argparse
+import hashlib
 import json
 from uuid import uuid4
 from pathlib import Path
@@ -64,7 +65,18 @@ def pack(texts, tokenizer, limit):
     return pack_cursor(texts, tokenizer, limit)[0]
 
 
-def append_shard(root, size, tokenizer, tokenizer_hash, offline):
+def split_documents(source, validation):
+    """Preserve raw row indices so the source cursor still works after filtering."""
+    for text in source:
+        if not text:
+            yield None
+            continue
+        key = hashlib.sha256(text.strip().encode("utf8")).digest()
+        held_out = int.from_bytes(key[:8], "big") % 200 == 0
+        yield text if held_out == validation else None
+
+
+def append_shard(root, size, tokenizer, tokenizer_hash, offline, validation_size=None):
     from huggingface_hub import HfApi, snapshot_download
 
     file = root / "dataset_state.json"
@@ -78,11 +90,24 @@ def append_shard(root, size, tokenizer, tokenizer_hash, offline):
         revision = (Path(snapshot_download(DATASET, repo_type="dataset", local_files_only=True)).name
                     if offline else HfApi().dataset_info(DATASET).sha)
         state = dict(**spec, revision=revision, id=uuid4().hex, document=0, offset=0, files=[])
+        if validation_size:
+            held = split_documents(documents(offline, revision), True)
+            val = pack(held, tokenizer, validation_size + 1)
+            val_path = root / "validation.pt"
+            if val_path.exists():
+                raise FileExistsError(f"Use a new data folder or restore the manifest for {val_path}")
+            atomic_write(val_path, lambda tmp: torch.save(val, tmp))
+            state["validation"] = dict(size=validation_size, sha256=digest(val_path),
+                                       split="sha256-1-in-200-v1")
+    if validation_size and state.get("validation", {}).get("size") != validation_size:
+        raise ValueError("Validation split is fixed at creation. Use a new root for a new split.")
     number = len(state["files"]) + 1
     path = root / f"shard_{number:05d}.pt"
     if path.exists():
         raise FileExistsError(f"Unlisted shard {path}. Move it aside before retrying.")
     source = documents(offline, state["revision"], state["document"])
+    if "validation" in state:
+        source = split_documents(source, False)
     tokens, doc, offset = pack_cursor(source, tokenizer, size + 1,
                                       state["document"], state["offset"])
     atomic_write(path, lambda tmp: torch.save(tokens, tmp))
@@ -102,9 +127,12 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--shard-size", type=int, help="Append one shard with N next-token targets")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--validation-size", type=int, help="Fixed held-out targets for a new shard dataset")
     parser.add_argument("--storage-root", type=Path,
                         help="Prepare shards in ROOT/data on a local or mounted filesystem")
     args = parser.parse_args()
+    if args.validation_size is not None and (args.validation_size < 1 or not args.shard_size):
+        parser.error("--validation-size requires a positive target count and --shard-size")
     if args.storage_root is not None:
         if args.output_dir or args.shard_size is None:
             parser.error("--storage-root requires --shard-size and replaces --output-dir")
@@ -125,7 +153,7 @@ def main():
     tokenizer.no_truncation()
     if args.shard_size:
         append_shard(args.output_dir or Path("data/fineweb-edu"), args.shard_size,
-                     tokenizer, digest(Path(path)), args.offline)
+                     tokenizer, digest(Path(path)), args.offline, args.validation_size)
         return
     tokens = pack(documents(args.offline), tokenizer, args.limit)
     with args.output.open("xb") as out:
