@@ -47,7 +47,7 @@ class TrainingTests(unittest.TestCase):
             make_scheduler(opt, 3, 3, 0, "cosine")
 
     def test_sizes(self):
-        for key, size in [("500m", 497051904), ("10b", 9980332032)]:
+        for key, size in [("500m", 497051904), ("1b", 992699392), ("10b", 9980332032)]:
             model = build_model(PRESETS[key], "meta", torch.float32)
             self.assertEqual(sum(p.numel() for p in model.parameters()), size)
 

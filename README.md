@@ -14,9 +14,10 @@ your setup before spending GPU time.
 | Preset | Parameters | Layers | Width | Query / KV heads | Routed / shared expert width |
 |---|---:|---:|---:|---:|---:|
 | `500m` | 497,051,904 | 9 | 768 | 12 / 3 | 768 / 1,536 |
+| `1b` | 992,699,392 | 12 | 1,024 | 16 / 4 | 1,024 / 2,560 |
 | `10b` | 9,980,332,032 | 28 | 2,048 | 32 / 8 | 3,072 / 4,096 |
 
-Both presets use the same 128,256-token vocabulary. Counts include separate
+All presets use the same 128,256-token vocabulary. Counts include separate
 input embeddings and output weights. The 10b preset uses wider routed experts
 than the original 2,048-wide design to reach approximately 10B parameters.
 
@@ -162,6 +163,28 @@ must fit the context window. Use `--offline` for cached tokenizer access
 in preparation, sampling and generation. Generation recomputes the prefix
 each token. Expect incoherent output from a short smoke test.
 
+## RunPod batch and sequence length sweep
+
+Run `bash benchmark_sweep.sh` from the repository on a BF16-capable GPU.
+The default storage root is `/workspace/dakshai/fineweb-2b`. To use another
+dataset, run `bash benchmark_sweep.sh /path/to/root` with the folder containing
+`data/dataset_state.json`.
+
+The script defaults to `1b`. Supply your rental rate to print the projected
+GPU cost for 2B training tokens per configuration. For example, at $3/hour
+run `GPU_HOURLY_USD=3 bash benchmark_sweep.sh`. This projects steady-state
+training only. Budget separately for the sweep, validation, checkpointing,
+startup, idle time and storage. Use `PRESET=500m bash benchmark_sweep.sh`
+for a smaller comparison.
+
+The script runs nine independent AdamW benchmarks across sequence lengths
+512, 1024 and 2048. Each uses 65,536 targets per update for 500 updates,
+excluding the first 25 from throughput. Each configuration starts at the
+beginning and needs 32,768,000 targets when using the 100M-target shards.
+Find logs and JSON summaries under `ROOT/benchmark-sweep/<run>/<configuration>/`.
+Failed configurations leave a run.log. The sweep continues and exits nonzero
+if any configuration failed.
+
 ## RunPod H100 pilot with 300M targets and a 2B schedule
 
 From the repository root in Bash, use the mounted volume containing the
@@ -169,7 +192,8 @@ three prepared 100M-target shards and validation.pt. Start with a benchmark.
 
 ```bash
 ROOT=/workspace/dakshai/fineweb-2b
-RUN=(python train.py --storage-root "$ROOT" --preset 500m --device cuda
+RUN=(python train.py --data-dir "$ROOT/data" --checkpoint-dir "$ROOT/checkpoints-1b"
+     --metrics-dir "$ROOT/metrics-1b" --preset 1b --device cuda
      --precision bf16 --optimizer adamw --seq-len 1024 --batch-size 8
      --grad-accum-steps 8 --scheduler cosine --total-tokens 2000000000
      --warmup-tokens 40000000 --lr 3e-4 --min-lr 3e-5 --log-every 10)
@@ -178,7 +202,7 @@ RUN=(python train.py --storage-root "$ROOT" --preset 500m --device cuda
 
 `--benchmark` alone runs 100 optimizer updates from fresh weights. It skips
 validation and checkpoint reads and writes. Check the summary JSON under
-`$ROOT/metrics/benchmarks/`. Throughput excludes the first five updates.
+`$ROOT/metrics-1b/benchmarks/`. Throughput excludes the first five updates.
 Peak GPU memory includes warmup. Add `--gpu-cost-per-hour` with your hourly
 rate for cost estimates.
 
@@ -670,7 +694,7 @@ The Colab notebook displays the latest log before unmounting Drive.
 | Flag | Default | Purpose |
 |---|---|---|
 | `--storage-root` | omitted | Use sequential shards in ROOT/data and three checkpoints in ROOT/checkpoints. |
-| `--preset` | `500m` | Select `500m` or `10b`. |
+| `--preset` | `500m` | Select `500m`, `1b` or `10b`. |
 | `--device` | `auto` | Prefer CUDA when detected. Specify `cpu` or `cuda` explicitly to override. |
 | `--steps` | 1 | Number of optimizer updates. |
 | `--batch-size` | 1 | Token windows per microbatch. |
@@ -714,7 +738,7 @@ The logged LR is the rate used for that update. In this example it starts
 at 0.00003, reaches 0.0003 on step 10 and returns to 0.00003 on step 100.
 A single-step run uses the peak rate. AdamW uses betas (0.9, 0.95), FP32
 weights and moments, and BF16 autocast on compatible CUDA devices.
-Allow roughly **8 GB for 500m** or **160 GB for 10b** for weights, full
+Allow roughly **8 GB for 500m**, **16 GB for 1b** or **160 GB for 10b** for weights, full
 gradients and moments, plus activations and runtime memory. Use the default
 BF16 SGD on smaller machines. The 80 GB GPU example above applies to SGD only.
 

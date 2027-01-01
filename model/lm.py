@@ -7,6 +7,8 @@ from .transformer import DakshAI
 PRESETS = {
     "500m": dict(vocab_size=128256, width=768, heads=12, kv_heads=3,
                  num_layers=9, expert_dim=768, shared_dim=1536),
+    "1b": dict(vocab_size=128256, width=1024, heads=16, kv_heads=4,
+               num_layers=12, expert_dim=1024, shared_dim=2560),
     "10b": dict(vocab_size=128256, width=2048, heads=32, kv_heads=8,
                 num_layers=28, expert_dim=3072, shared_dim=4096),
 }
