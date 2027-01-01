@@ -162,13 +162,75 @@ must fit the context window. Use `--offline` for cached tokenizer access
 in preparation, sampling and generation. Generation recomputes the prefix
 each token. Expect incoherent output from a short smoke test.
 
+## RunPod H100 pilot with 300M targets and a 2B schedule
+
+From the repository root in Bash, use the mounted volume containing the
+three prepared 100M-target shards and validation.pt. Start with a benchmark.
+
+```bash
+ROOT=/workspace/dakshai/fineweb-2b
+RUN=(python train.py --storage-root "$ROOT" --preset 500m --device cuda
+     --precision bf16 --optimizer adamw --seq-len 1024 --batch-size 8
+     --grad-accum-steps 8 --scheduler cosine --total-tokens 2000000000
+     --warmup-tokens 40000000 --lr 3e-4 --min-lr 3e-5 --log-every 10)
+"${RUN[@]}" --benchmark 100 --benchmark-warmup 5
+```
+
+`--benchmark` alone runs 100 optimizer updates from fresh weights. It skips
+validation and checkpoint reads and writes. Check the summary JSON under
+`$ROOT/metrics/benchmarks/`. Throughput excludes the first five updates.
+Peak GPU memory includes warmup. Add `--gpu-cost-per-hour` with your hourly
+rate for cost estimates.
+
+Start training in the same Bash session. Rerun this command to resume.
+
+```bash
+"${RUN[@]}" --checkpoint-every-tokens 50000000 --eval-every 100 --eval-batches 20
+```
+
+Each full update processes 65,536 targets. The trainer saves at the first
+completed update crossing each global 50M boundary (first save at 50,003,968)
+and at shard ends. Only the latest three checkpoints are retained.
+The three shards take 4,578 updates including shorter final groups.
+
+`--total-tokens` sets the learning-rate horizon. The trainer stops when
+the prepared shards run out. Linear warmup spans 40M targets, then cosine
+decay continues toward 3e-5 at 2B. Each update uses the actual target count
+through the end of its accumulation group. Append the remaining 17 shards
+as available and rerun with the same schedule and batch settings.
+
 ## Sequential shards
 
-Use this mode to train through FineWeb-Edu in order. **If training stops
-during shard 2, rerun the same command. Training restores the model from
-the end of shard 1 and processes shard 2 from its beginning.** It never
-needs to open shard 1 again. With no completed checkpoint, it starts at
+Use this mode to train through FineWeb-Edu in order. Rerun the same command
+to resume at the latest saved target offset. By default, training saves at
+shard ends, so an interrupted shard starts over. With no checkpoint, it starts at
 shard 1. The existing `--tokens` mode still samples random windows.
+
+### Background reads on persistent volumes
+
+Sequential training and benchmarks default to `--prefetch-batches 3`.
+One worker copies upcoming CPU microbatches from memory-mapped PyTorch
+shards in order. Taking the first batch frees a slot for the fourth.
+CUDA runs use pinned host buffers and nonblocking transfers. Gradient
+accumulation still controls how many microbatches make up an update.
+Checkpoint offsets count only targets in completed updates.
+
+The first shard must pass checksum and token checks before training.
+While training, a second worker verifies the next shard if this run will
+need it. Both checks scan the full file. The OS may cache mapped pages
+beyond the three queued batches. Slow storage can still drain the queue.
+
+Compare these runs in the same Bash session as the H100 pilot. Use the
+same GPU and repeat in reverse order to check for filesystem cache effects.
+
+```bash
+"${RUN[@]}" --benchmark 100 --prefetch-batches 0
+"${RUN[@]}" --benchmark 100 --prefetch-batches 3
+```
+
+Zero disables both background workers. A 100-update run within one shard
+measures steady-state throughput only. To measure the effect of verifying
+the next shard ahead of time, include a shard boundary in the run.
 
 ### Prepare and train
 
@@ -222,13 +284,15 @@ or roll back to an earlier checkpoint.
 
 - Append `-fresh` to start at shard 1. Choose a new `--checkpoint-dir` to
   keep a separate history. Use `--resume path/to/state.ckpt` to select
-  a specific completed shard. Preserve the batch size and sequence length.
+  a specific checkpoint. Preserve batch size, accumulation and sequence length.
 - Shard mode defaults to a constant learning rate for both SGD and AdamW,
-  so the total training length can grow. Use `--scheduler cosine` only
-  when all shards are prepared before training and the total stays fixed.
-- Omit `--steps`, `--save-every`, `--stop-after`, `--tokens`, `--checkpoint`
-  and `--mirror` in this mode. The shard boundaries determine when to save.
-  Pick a shard size that balances replay time against checkpoint write cost.
+  so the total training length can grow. Step-based cosine requires a fixed
+  dataset. For cosine across appended shards, set `--total-tokens` from
+  the first run and use `--warmup-tokens` instead of `--warmup-steps`.
+- Use `--stop-after N` to save and pause at global optimizer step N.
+  Remove that flag to continue. Use `--checkpoint-every-tokens N` for
+  periodic saves within shards. Unsaved updates are replayed after a crash.
+- Omit `--steps`, `--save-every`, `--tokens`, `--checkpoint` and `--mirror`.
 
 ## Persistent storage for sequential training
 
@@ -326,8 +390,8 @@ important runs.
 
 Both workflows keep `data/dataset_state.json` and `data/shard_*.pt` under
 the selected root. Each of the three retained checkpoint directories
-contains `state.ckpt`, `dataset_state.json` and `COMPLETE`. An interrupted
-shard restarts from its beginning. If all shards are complete, append
+contains `state.ckpt`, `dataset_state.json` and `COMPLETE`. Training resumes
+at the saved shard and offset. If all shards are complete, append
 another one before continuing. Drive and RunPod are separate stores and
 do not sync with one another.
 

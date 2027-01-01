@@ -25,6 +25,7 @@ class TrainingMetrics:
         self.previous = start_step
         self.tokens = 0
         self.flops = 0
+        self.benchmark = None
         self.pending = queue.Queue(maxsize=128)
         session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:10]
         self.info = dict(session=session, resumed_after=start_step, preset=preset,
@@ -76,6 +77,24 @@ class TrainingMetrics:
         if self.directory is not None and self.tokens == 0:
             self.started = time.perf_counter()
 
+    def start_benchmark(self, warmup):
+        self.benchmark = dict(warmup_steps=warmup, measured_steps=0, tokens=0,
+                              seconds=0.0, flops=0)
+
+    def finish_benchmark(self):
+        stats = self.benchmark
+        speed = stats["tokens"] / stats["seconds"]
+        report = dict(**self.info, **stats, tokens_per_sec=speed,
+                      step_ms=1000 * stats["seconds"] / stats["measured_steps"])
+        report.update(rates(stats["flops"] / stats["tokens"], speed, self.info["peak_tflops"],
+                            self.info["gpu_count"], self.info["gpu_cost_per_hour"]))
+        if self.device == "cuda":
+            report["peak_vram_gib"] = torch.cuda.max_memory_allocated() / 2**30
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / f"summary-{self.info['session']}.json"
+        path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf8")
+        print(f"Benchmark summary: {path}\n{json.dumps(report, indent=2)}", flush=True)
+
     def record(self, step, loss, norm, lr, targets, shard, boundary, flops=0):
         if self.directory is None:
             return
@@ -90,6 +109,11 @@ class TrainingMetrics:
         # Only one device-to-host transfer per reporting window.
         loss_sum, norm_sum = self.sums.tolist()
         elapsed = max(time.perf_counter() - self.started, 1e-9)
+        if self.benchmark is not None and step > self.benchmark["warmup_steps"]:
+            self.benchmark["tokens"] += self.tokens
+            self.benchmark["seconds"] += elapsed
+            self.benchmark["flops"] += self.flops
+            self.benchmark["measured_steps"] += count
         row = dict(**self.info, utc=datetime.now(timezone.utc).isoformat(),
                    step=step, shard=shard, interval_steps=count, lr=lr,
                    loss=loss_sum / self.tokens, grad_norm=norm_sum / count,

@@ -159,7 +159,7 @@ def read_checkpoint(source, settings, *, verified=False):
                                 else "fp32")
     changed = sorted(k for k in settings if settings[k] != old.get(k)
                      and not (k == "tokenizer_hash" and k not in old))
-    if settings.get("scheduler") == "constant" and settings["steps"] >= old["steps"]:
+    if (settings.get("scheduler") == "constant" or settings.get("total_tokens")) and settings["steps"] >= old["steps"]:
         if "steps" in changed:
             changed.remove("steps")
     if changed:

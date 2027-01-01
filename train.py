@@ -1,5 +1,8 @@
 """Next-token training on synthetic data or a flat tensor of token IDs."""
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import math
 import hashlib
 import json
@@ -15,23 +18,120 @@ from model.lm import PRESETS, build_model
 from checkpoint import CheckpointManager, digest, read_checkpoint, restore_training, save_checkpoint
 
 
-def shard_batches(root, manifest, completed, seq_len, batch_size, vocab):
-    for number, entry in enumerate(manifest["files"][completed:], start=completed + 1):
+@contextmanager
+def prefetch_batches(source, depth, pin=False):
+    """Serialize reads on one worker and refill each slot as it is consumed."""
+    if not depth or source is None:
+        yield source
+        return
+
+    def read():
+        item = next(source, None)
+        if item is None:
+            return None
+        batch, number, last = item
+        # Copy even contiguous views so queued batches own their storage.
+        buf = torch.empty(batch.shape, dtype=batch.dtype, device="cpu", pin_memory=pin)
+        return buf.copy_(batch), number, last
+
+    def stream(pool):
+        pending = deque(pool.submit(read) for _ in range(depth))
+        while pending:
+            item = pending.popleft().result()
+            if item is None:
+                return
+            pending.append(pool.submit(read))
+            yield item
+
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="batch-reader")
+    try:
+        yield stream(pool)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        source.close()
+
+
+def shard_batches(root, manifest, completed, seq_len, batch_size, vocab, offset=0,
+                  limit=None, lookahead=False):
+    def load(number):
+        entry = manifest["files"][number-1]
         path = root / f"shard_{number:05d}.pt"
         if entry["name"] != path.name or digest(path) != entry["sha256"]:
             raise ValueError(f"Invalid shard: {path}")
-        tokens = torch.load(path, map_location="cpu", weights_only=True)
+        tokens = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         if (tokens.shape != (manifest["shard_size"] + 1,) or tokens.dtype != torch.long
                 or tokens.min() < 0 or tokens.max() >= vocab):
             raise ValueError(f"Invalid token data in {path}")
-        print(f"Training shard {number}: {path}", flush=True)
-        full, tail = divmod(len(tokens) - 1, seq_len)
-        for i in range(0, full, batch_size):
-            stop = min(full, i + batch_size)
-            windows = tokens[i * seq_len:stop * seq_len + 1].unfold(0, seq_len + 1, seq_len)
-            yield windows, number, stop == full and not tail
-        if tail:
-            yield tokens[-tail - 1:].unsqueeze(0), number, True
+        return tokens
+
+    end = limit or len(manifest["files"])
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="shard-check") as pool:
+        upcoming = None
+        for number in range(completed + 1, end + 1):
+            tokens = upcoming.result() if upcoming else load(number)
+            if lookahead and number < end:
+                upcoming = pool.submit(load, number + 1)
+            yield from windows_for_shard(tokens, number, seq_len, batch_size, offset)
+            offset = 0
+            del tokens
+
+
+def windows_for_shard(tokens, number, seq_len, batch_size, offset):
+    print(f"Reading shard {number} from target offset {offset}", flush=True)
+    full, tail = divmod(len(tokens) - 1, seq_len)
+    for i in range(offset // seq_len, full, batch_size):
+        stop = min(full, i + batch_size)
+        windows = tokens[i * seq_len:stop * seq_len + 1].unfold(0, seq_len + 1, seq_len)
+        yield windows, number, stop == full and not tail
+    if tail:
+        yield tokens[-tail - 1:].unsqueeze(0), number, True
+
+
+def token_lr(position, total, warmup, peak, floor, schedule):
+    """Rate at the end of the upcoming optimizer group, in prediction targets."""
+    if warmup and position <= warmup:
+        return peak * position / warmup
+    if schedule == "constant":
+        return peak
+    fraction = min(1.0, (position - warmup) / (total - warmup))
+    return floor + (peak - floor) * (1 + math.cos(math.pi * fraction)) / 2
+
+
+class TokenScheduler:
+    """The next update's actual size is known only after assembling its microbatches."""
+    def __init__(self, optimizer, args):
+        self.optimizer = optimizer
+        self.args = args
+        self.tokens = 0
+
+    def prepare(self, targets):
+        a = self.args
+        rate = token_lr(self.tokens + targets, a.total_tokens, a.warmup_tokens,
+                        a.lr, a.min_lr, a.scheduler)
+        for group in self.optimizer.param_groups:
+            group["lr"] = rate
+
+    def state_dict(self):
+        return {"tokens": self.tokens}
+
+    def load_state_dict(self, state):
+        self.tokens = state["tokens"]
+
+
+def resume_cursor(progress, step, manifest, per_shard, args):
+    completed, partial = divmod(step, per_shard)
+    size = manifest["shard_size"]
+    width = args.seq_len * args.batch_size * args.grad_accum_steps
+    offset = min(partial * width, size - size % args.seq_len)
+    if (progress["last_completed_shard"] != completed
+            or progress.get("token_offset", 0) != offset
+            or progress.get("dataset_id") != manifest["id"]
+            or progress.get("global_step") != step
+            or progress.get("total_tokens", completed * size + offset) != completed * size + offset):
+        raise ValueError("Inconsistent checkpoint shard progress")
+    if partial and progress.get("shard_sha256") != manifest["files"][completed]["sha256"]:
+        raise ValueError("Partially trained shard has changed")
+    return completed, offset
 
 
 def make_optimizer(model, name, lr, weight_decay):
@@ -137,6 +237,8 @@ def main():
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--prefetch-batches", type=int, default=3,
+                        help="Queued shard microbatches (0 disables background reads)")
     parser.add_argument("--eval-every", type=int, default=0)
     parser.add_argument("--eval-batches", type=int, default=20)
     parser.add_argument("--validation-tokens", type=Path)
@@ -162,12 +264,44 @@ def main():
     source.add_argument("--resume", help="Explicit checkpoint file or completed directory")
     source.add_argument("--fresh", "-fresh", action="store_true", help="Ignore existing checkpoints")
     parser.add_argument("--stop-after", type=int, help="Pause at this absolute step and save")
+    parser.add_argument("--checkpoint-every-tokens", type=int, help="Shard-mode global target interval")
+    parser.add_argument("--benchmark", "--benchmark-steps", nargs="?", type=int, const=100,
+                        help="Run N fresh optimizer updates without checkpoint I/O (default 100)")
+    parser.add_argument("--benchmark-warmup", type=int, help="Updates omitted from benchmark statistics")
+    parser.add_argument("--total-tokens", type=int, help="Global LR schedule horizon across shards")
+    parser.add_argument("--warmup-tokens", type=int, help="Linear warmup in prediction targets")
     parser.add_argument("--inspect", action="store_true", help="count parameters only")
     parser.add_argument("--metrics", choices=["basic", "off"], default="basic")
     add_cost_options(parser)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--metrics-dir", type=Path, help="Override metrics output directory")
     args = parser.parse_args()
+    if args.prefetch_batches < 0:
+        parser.error("--prefetch-batches must be nonnegative")
+    if args.benchmark is not None:
+        if args.benchmark_warmup is None:
+            args.benchmark_warmup = min(5, args.benchmark // 10)
+        if not 0 <= args.benchmark_warmup < args.benchmark:
+            parser.error("Benchmark requires 0 <= warmup < updates")
+        if (args.resume or args.checkpoint or args.mirror or args.stop_after is not None
+                or args.checkpoint_every_tokens is not None or args.save_every is not None
+                or args.steps is not None or args.eval_every or args.sample_every or args.metrics == "off"):
+            parser.error("Benchmark sets its own step limit, needs basic metrics and skips checkpointing and evaluation")
+        args.fresh = True
+    elif args.benchmark_warmup is not None:
+        parser.error("--benchmark-warmup requires --benchmark")
+    if args.checkpoint_every_tokens is not None and args.checkpoint_every_tokens < 1:
+        parser.error("--checkpoint-every-tokens must be positive")
+    if args.total_tokens is not None:
+        if args.warmup_steps is not None:
+            parser.error("Use --warmup-tokens with --total-tokens")
+        args.warmup_tokens = args.warmup_tokens if args.warmup_tokens is not None else args.total_tokens // 50
+        if not 0 <= args.warmup_tokens < args.total_tokens:
+            parser.error("Require 0 <= warmup-tokens < total-tokens")
+        args.warmup_steps = 0
+        args.scheduler = args.scheduler or "cosine"
+    elif args.warmup_tokens is not None:
+        parser.error("--warmup-tokens requires --total-tokens")
     if min(args.grad_accum_steps, args.eval_batches, args.max_new_tokens) < 1 or min(args.eval_every, args.sample_every) < 0:
         parser.error("Use positive counts and nonnegative evaluation/sample intervals")
     if args.validation_tokens and not args.eval_every:
@@ -183,9 +317,9 @@ def main():
     manifest = None
     if args.data_dir:
         if (args.tokens or args.steps is not None or args.save_every is not None or
-                args.checkpoint or args.mirror or args.stop_after is not None):
+                args.checkpoint or args.mirror):
             parser.error("--data-dir uses local history and one pass with a save after each shard. "
-                         "Omit --tokens, --steps, --save-every, --stop-after, --checkpoint and --mirror")
+                         "Omit --tokens, --steps, --save-every, --checkpoint and --mirror")
         if min(args.seq_len, args.batch_size) < 1:
             parser.error("Use positive sequence length and batch size")
         manifest_path = args.data_dir / "dataset_state.json"
@@ -196,7 +330,15 @@ def main():
         micro_per_shard = (full + args.batch_size - 1) // args.batch_size + bool(tail)
         per_shard = math.ceil(micro_per_shard / args.grad_accum_steps)
         args.steps = len(manifest["files"]) * per_shard
+        if args.benchmark and args.benchmark > args.steps:
+            parser.error("Insufficient prepared shards for that many benchmark updates")
+        if args.total_tokens and len(manifest["files"]) * manifest["shard_size"] > args.total_tokens:
+            parser.error("The schedule horizon must cover all prepared targets")
         args.scheduler = args.scheduler or "constant"
+    elif args.checkpoint_every_tokens or args.total_tokens:
+        parser.error("Token intervals and global token schedules require --storage-root or --data-dir")
+    if args.benchmark:
+        args.steps = args.benchmark
     elif args.steps is None:
         args.steps = 1
     if args.save_every is None:
@@ -299,6 +441,7 @@ def main():
     completed = 0
     if manifest:
         settings["dataset_id"] = manifest["id"]
+        settings.update(total_tokens=args.total_tokens, warmup_tokens=args.warmup_tokens)
         if manifest.get("tokenizer_hash"):
             settings["tokenizer_hash"] = manifest["tokenizer_hash"]
         settings["shard_size"] = manifest["shard_size"]
@@ -315,16 +458,15 @@ def main():
                 args.resume = str(latest)
                 verified = True
     start_step = 0
+    offset = 0
     if args.resume:
         state = read_checkpoint(args.resume, settings, verified=verified)
         start_step = state["step"]
         if manifest:
-            completed = state["dataset_state"]["last_completed_shard"]
-            if completed * per_shard != start_step:
-                raise ValueError("Inconsistent checkpoint shard progress")
+            completed, offset = resume_cursor(state["dataset_state"], start_step, manifest, per_shard, args)
         print(f"Resuming {args.resume} after step {start_step}", flush=True)
-        if start_step >= args.steps:
-            print("Run already complete")
+        if start_step >= (args.stop_after or args.steps):
+            print("Run already complete for requested range")
             return
         # Reuse loaded CPU tensors instead of allocating a second full model.
         model = build_model(config, "meta", dtype)
@@ -339,23 +481,32 @@ def main():
         print("Starting fresh", flush=True)
         model = build_model(config, device, dtype)
     optimizer = make_optimizer(model, args.optimizer, args.lr, args.weight_decay)
-    scheduler = make_scheduler(optimizer, args.steps, args.warmup_steps,
-                               args.min_lr, args.scheduler)
+    scheduler = (TokenScheduler(optimizer, args)
+                 if args.total_tokens else make_scheduler(optimizer, args.steps, args.warmup_steps,
+                                                         args.min_lr, args.scheduler))
     if args.resume:
         restore_training(state, optimizer, scheduler, scaler)
         del state
     end_step = args.stop_after or args.steps
+    source = None
     if manifest:
-        batches = shard_batches(args.data_dir, manifest, completed, args.seq_len,
-                                args.batch_size, vocab)
+        source = shard_batches(args.data_dir, manifest, completed, args.seq_len,
+                               args.batch_size, vocab, offset, math.ceil(end_step / per_shard),
+                               lookahead=bool(args.prefetch_batches))
     directory = args.metrics_dir or (args.storage_root / "metrics" if args.storage_root
                                      else Path("metrics") / run)
     tokenizer = load_tokenizer(args.offline, settings.get("tokenizer_hash")) if args.sample_every else None
-    consumed = (completed * manifest["shard_size"] if manifest else
+    if args.benchmark:
+        directory = directory / "benchmarks"
+    consumed = (completed * manifest["shard_size"] + offset if manifest else
                 start_step * args.batch_size * args.seq_len * args.grad_accum_steps)
-    with TrainingMetrics(directory if args.metrics == "basic" else None, args.log_every,
+    if args.total_tokens and scheduler.tokens != consumed:
+        raise ValueError("Scheduler and checkpoint token counts disagree")
+    with prefetch_batches(source, args.prefetch_batches, device == "cuda") as batches, \
+            TrainingMetrics(directory if args.metrics == "basic" else None, args.log_every,
                          device, start_step, consumed, args.preset, args.optimizer) as metrics:
         metrics.info["precision"] = precision
+        metrics.info["prefetch_batches"] = args.prefetch_batches if manifest else 0
         metrics.info["grad_accum_steps"] = args.grad_accum_steps
         if args.metrics == "basic":
             hw = hardware(device, precision, args.peak_tflops)
@@ -365,7 +516,10 @@ def main():
             print(f"Compute: {compute.active:,} active matmul parameters | "
                   f"{hw['gpu_name'] or 'CPU'} | peak TFLOPS: {hw['peak_tflops'] or 'unknown'}",
                   flush=True)
-        micro_step = completed * micro_per_shard if manifest else start_step * args.grad_accum_steps
+        micro_step = (completed * micro_per_shard + (start_step % per_shard) * args.grad_accum_steps
+                      if manifest else start_step * args.grad_accum_steps)
+        if args.benchmark:
+            metrics.start_benchmark(args.benchmark_warmup)
         def log_result(kind, result):
             directory.mkdir(parents=True, exist_ok=True)
             with (directory / f"{kind}-{metrics.info['session']}.jsonl").open("a", encoding="utf8") as out:
@@ -383,24 +537,37 @@ def main():
                 else:
                     starts = torch.randint(len(data) - args.seq_len, (args.batch_size, 1))
                     batch = data[starts + torch.arange(args.seq_len + 1)]
-                group.append(batch.to(device))
+                group.append(batch.to(device, non_blocking=bool(manifest and args.prefetch_batches)))
                 if manifest and last:
                     break
+            targets = sum(b.size(0) * (b.size(1)-1) for b in group)
+            if args.total_tokens:
+                scheduler.prepare(targets)
             lr = optimizer.param_groups[0]["lr"]
             loss, norm = train_step(model, optimizer, group[0] if len(group) == 1 else group, precision, scaler)
-            scheduler.step()
+            if args.total_tokens:
+                scheduler.tokens += targets
+            else:
+                scheduler.step()
             micro_step += len(group)
             metrics.info["micro_step"] = micro_step
-            boundary = last if manifest else (step == end_step or step % args.save_every == 0)
+            interval = args.checkpoint_every_tokens
+            crossed = interval and (consumed + targets) // interval > consumed // interval
+            consumed += targets
+            boundary = step == end_step or (last or crossed if manifest else step % args.save_every == 0)
             evaluate = args.eval_every and (step % args.eval_every == 0 or step == end_step)
             sample = args.sample_every and (step % args.sample_every == 0 or step == end_step)
-            metrics.record(step, loss, norm, lr, sum(b.size(0)*(b.size(1)-1) for b in group),
-                           number if manifest else None, bool(boundary or evaluate or sample),
+            metrics.record(step, loss, norm, lr, targets,
+                           number if manifest else None, bool(boundary or evaluate or sample or step == args.benchmark_warmup),
                            flops=compute.group_flops(group) if args.metrics == "basic" else 0)
+            if args.benchmark:
+                continue
             if manifest:
-                if last:
-                    progress = dict(dataset_id=manifest["id"], last_completed_shard=number,
-                                    next_shard=number + 1, global_step=step)
+                if boundary:
+                    done, cursor = divmod(consumed, manifest["shard_size"])
+                    progress = dict(dataset_id=manifest["id"], last_completed_shard=done,
+                                    next_shard=done + 1, global_step=step, token_offset=cursor,
+                                    total_tokens=consumed, shard_sha256=manifest["files"][number-1]["sha256"])
                     manager.save(model, optimizer, scheduler, step, settings, progress, scaler=scaler)
             elif boundary:
                 if args.checkpoint:
@@ -416,6 +583,8 @@ def main():
                     text = generate(model, tokenizer, prompt, max_new_tokens=args.max_new_tokens,
                                     greedy=True, precision=precision)
                     log_result("samples", dict(prompt=prompt, text=text))
+        if args.benchmark:
+            metrics.finish_benchmark()
 
 
 if __name__ == "__main__":
