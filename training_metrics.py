@@ -8,6 +8,7 @@ from uuid import uuid4
 import warnings
 
 import torch
+from compute_profile import rates
 
 try:
     import psutil
@@ -23,6 +24,7 @@ class TrainingMetrics:
         self.total_tokens = total_tokens
         self.previous = start_step
         self.tokens = 0
+        self.flops = 0
         self.pending = queue.Queue(maxsize=128)
         session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:10]
         self.info = dict(session=session, resumed_after=start_step, preset=preset,
@@ -74,12 +76,13 @@ class TrainingMetrics:
         if self.directory is not None and self.tokens == 0:
             self.started = time.perf_counter()
 
-    def record(self, step, loss, norm, lr, targets, shard, boundary):
+    def record(self, step, loss, norm, lr, targets, shard, boundary, flops=0):
         if self.directory is None:
             return
         self.sums[0].add_(loss.detach(), alpha=targets)
         self.sums[1].add_(norm.detach())
         self.tokens += targets
+        self.flops += flops
         self.total_tokens += targets
         count = step - self.previous
         if count < self.interval and not boundary:
@@ -97,13 +100,24 @@ class TrainingMetrics:
             row.update(cuda_allocated_bytes=torch.cuda.memory_allocated(),
                        cuda_reserved_bytes=torch.cuda.memory_reserved(),
                        cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated())
+        extra = ""
+        if self.flops:
+            row.update(interval_flops=self.flops, interval_seconds=elapsed,
+                       **rates(self.flops / self.tokens, row["tokens_per_sec"],
+                               row["peak_tflops"], row["gpu_count"], row["gpu_cost_per_hour"]))
+            extra = f" model_TFLOPS={row['achieved_tflops']:.3f}"
+            if row["mfu_percent"] is not None:
+                extra += f" MFU={row['mfu_percent']:.2f}%"
+            if row["cost_per_billion_usd"] is not None:
+                extra += f" USD/1B={row['cost_per_billion_usd']:.2f}"
         print(f"step={step} loss={row['loss']:.4f} lr={lr:.6g} "
               f"grad={row['grad_norm']:.3f} tokens/s={row['tokens_per_sec']:.1f} "
-              f"ms/step={row['step_ms']:.1f} total_tokens={self.total_tokens}", flush=True)
+              f"ms/step={row['step_ms']:.1f} total_tokens={self.total_tokens}{extra}", flush=True)
         try:
             self.pending.put_nowait((row, boundary))
         except queue.Full:
             warnings.warn("Metrics queue full. Dropped an interval to keep training moving.")
         self.previous = step
+        self.flops = 0
         self.tokens = 0
         self.sums.zero_()

@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 from training_metrics import TrainingMetrics
+from compute_profile import ModelCompute, add_cost_options, hardware
 from evaluation import generate, load_tokenizer, validate
 
 import torch
@@ -163,6 +164,7 @@ def main():
     parser.add_argument("--stop-after", type=int, help="Pause at this absolute step and save")
     parser.add_argument("--inspect", action="store_true", help="count parameters only")
     parser.add_argument("--metrics", choices=["basic", "off"], default="basic")
+    add_cost_options(parser)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--metrics-dir", type=Path, help="Override metrics output directory")
     args = parser.parse_args()
@@ -231,8 +233,11 @@ def main():
     torch.manual_seed(42)
     meta = build_model(config, "meta", torch.float32)
     count = sum(p.numel() for p in meta.parameters())
+    compute = ModelCompute.from_model(meta)
     print(f"{args.preset}: {count:,} parameters", flush=True)
     if args.inspect:
+        print(f"Active matmul parameters: {compute.active:,} | "
+              f"training FLOPs/token at length {args.seq_len}: {compute.per_token(args.seq_len):,}")
         return
     device = args.device
     if device == "auto":
@@ -244,6 +249,8 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     dtype = weight_dtype(device, adam, precision)
+    if device != "cuda" and (args.peak_tflops or args.gpu_cost_per_hour):
+        parser.error("GPU peak and rental price require CUDA. Use compute_profile.py for projections.")
     scaler = torch.amp.GradScaler("cuda", init_scale=4096) if precision == "fp16" else None
     if device == "cuda":
         bytes_per_param = 16 if adam else 8 if dtype == torch.float32 else 4
@@ -350,6 +357,14 @@ def main():
                          device, start_step, consumed, args.preset, args.optimizer) as metrics:
         metrics.info["precision"] = precision
         metrics.info["grad_accum_steps"] = args.grad_accum_steps
+        if args.metrics == "basic":
+            hw = hardware(device, precision, args.peak_tflops)
+            metrics.info.update(hw, total_parameters=count, active_matmul_parameters=compute.active,
+                                sequence_length=args.seq_len, batch_size=args.batch_size,
+                                gpu_cost_per_hour=args.gpu_cost_per_hour)
+            print(f"Compute: {compute.active:,} active matmul parameters | "
+                  f"{hw['gpu_name'] or 'CPU'} | peak TFLOPS: {hw['peak_tflops'] or 'unknown'}",
+                  flush=True)
         micro_step = completed * micro_per_shard if manifest else start_step * args.grad_accum_steps
         def log_result(kind, result):
             directory.mkdir(parents=True, exist_ok=True)
@@ -380,7 +395,8 @@ def main():
             evaluate = args.eval_every and (step % args.eval_every == 0 or step == end_step)
             sample = args.sample_every and (step % args.sample_every == 0 or step == end_step)
             metrics.record(step, loss, norm, lr, sum(b.size(0)*(b.size(1)-1) for b in group),
-                           number if manifest else None, bool(boundary or evaluate or sample))
+                           number if manifest else None, bool(boundary or evaluate or sample),
+                           flops=compute.group_flops(group) if args.metrics == "basic" else 0)
             if manifest:
                 if last:
                     progress = dict(dataset_id=manifest["id"], last_completed_shard=number,

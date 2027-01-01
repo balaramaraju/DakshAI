@@ -339,7 +339,7 @@ with relative paths and the small training sample. It excludes the virtual
 environment, Git history, Hugging Face credentials and model weights.
 
 ```bash
-python -m zipfile -c DakshAI.zip train.py evaluation.py generate.py benchmark_precision.py training_metrics.py checkpoint.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
+python -m zipfile -c DakshAI.zip train.py evaluation.py generate.py benchmark_precision.py compute_profile.py training_metrics.py checkpoint.py prepare_data.py model tests README.md LICENSE fineweb-edu.pt
 ```
 
 Upload the archive only to your own runtime. If using a Git checkout instead,
@@ -509,6 +509,69 @@ with a reduced scale. Checkpoints include precision and scaler state.
 Use `--precision fp32` for previous T4 checkpoints. Keep separate checkpoint
 directories when comparing precisions. A prior BF16 AdamW checkpoint lacks
 precision metadata and is treated as FP32 because it stores FP32 weights.
+
+## FLOPs, hardware efficiency and cost
+
+Run the calculator locally without allocating training weights or renting a GPU.
+The first command uses measured T4 throughput. The second is a hypothetical
+eight-GPU projection with an example rental rate. Supply aggregate tokens/sec
+and a per-GPU hourly rate. The calculator does not launch distributed training.
+
+```bash
+python compute_profile.py --preset 500m --seq-len 128 --gpu t4 --precision fp16 --tokens-per-sec 5136.02
+python compute_profile.py --preset 10b --seq-len 4096 --gpu h100-sxm --gpu-count 8 --precision bf16 --tokens-per-sec 120000 --gpu-cost-per-hour 4.39 --tokens 1000000000000
+```
+
+The T4 example yields 5.465 model TFLOPS and 8.41% MFU. At the assumed
+120,000 tokens/s the H100 scenario yields 25.38% MFU, $81.30 per billion
+tokens and $81,296 in raw compute for a trillion tokens. Use benchmark
+results at the same architecture, context length, precision and GPU count
+before using these projections for budgeting.
+
+### Collect measurements
+
+Basic training metrics include these fields automatically. Supply the actual
+price for the active GPU to enable cost estimates. Example with a hypothetical
+hourly rate on a prepared T4 benchmark root:
+
+```bash
+python benchmark_precision.py --storage-root /content/drive/MyDrive/DakshAI/benchmark-large --gpu-cost-per-hour 0.50
+```
+
+The same price flag works with `train.py`. For a GPU without a known
+specification, pass `--peak-tflops` to train.py or compute_profile.py using
+the **dense** rating at the selected precision. A price is optional. Missing
+rates and unknown peaks produce null cost and MFU respectively. CPU runs
+report model TFLOPS only. The trainer counts one active CUDA device even
+when several are visible. Logs include GPU name, device memory, capability,
+nominal bandwidth when known, peak source, precision and batch settings.
+
+| GPU | Dense FP32 | Dense FP16 | Dense BF16 |
+|---|---:|---:|---:|
+| [T4](https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/tesla-t4/t4-tensor-core-datasheet-951643.pdf) | 8.1 | 65 | unavailable |
+| [A100](https://www.nvidia.com/en-us/data-center/a100/) | 19.5 | 312 | 312 |
+| [H100 SXM](https://www.nvidia.com/en-eu/data-center/h100/) | 67 | 989 | 989 |
+
+### Accounting convention
+
+Following the [PaLM MFU convention](https://arxiv.org/abs/2204.02311),
+estimate training work per target as `6 × active matrix weights + 12 × layers × width × sequence length`.
+Count Q/K/V/output projections, router, top-k equal-sized routed experts,
+shared experts and LM head. Exclude embedding lookups, normalization,
+pointwise operations and optimizer work. Full-square attention is a reference
+convention even when causal kernels skip masked entries. Each multiply-add
+counts twice. This estimates useful model work, not hardware counter FLOPs
+or GPU busy time. Do not use 2:4 structured sparsity peaks for MoE routing.
+
+- Sum actual microbatch FLOPs, including short tails. Divide by interval
+  seconds and 1e12 for achieved TFLOPS. MFU is 100 times this rate divided
+  by aggregate reference TFLOPS. Use sums of work and time across intervals.
+- Compute USD per billion targets as `1e9 × GPUs × USD/hour/GPU ÷ (3600 × aggregate tokens/sec)`.
+  Training intervals exclude validation, sample generation and checkpoint
+  writes. The precision report excludes the first five updates for steady
+  state and separately times each training process including startup and
+  its temporary checkpoint. `wall_cost_per_billion_usd` extrapolates that
+  short-run overhead. Neither estimate includes storage or idle rental time.
 
 ## Training metrics
 

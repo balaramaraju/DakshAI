@@ -6,9 +6,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 import torch
+from compute_profile import positive, rates
 
 
 def summarize(rows, batch_size, precision):
@@ -25,7 +27,14 @@ def summarize(rows, batch_size, precision):
     seconds = sum(row["step_ms"] for row in measured) / 1000
     speed = sum(row["tokens"] for row in measured) / seconds
     peak = max(row["cuda_peak_allocated_bytes"] for row in rows) / 2**30
-    return dict(batch=batch_size, precision=precision, steps=len(rows),
+    compute = {}
+    if "interval_flops" in measured[0]:
+        info = measured[0]
+        per_token = sum(r["interval_flops"] for r in measured) / sum(r["tokens"] for r in measured)
+        compute = rates(per_token, speed, info["peak_tflops"], info["gpu_count"], info["gpu_cost_per_hour"])
+        compute.update(gpu_name=info["gpu_name"], peak_tflops=info["peak_tflops"],
+                       gpu_cost_per_hour=info["gpu_cost_per_hour"])
+    return dict(batch=batch_size, precision=precision, steps=len(rows), **compute,
                 tokens_sec=round(speed, 2), peak_GiB=round(peak, 4),
                 mean_loss=round(sum(r["loss"] for r in measured) / len(measured), 5),
                 finite=True, throughput_pass=speed >= {8: 4000, 16: 5000}[batch_size],
@@ -35,6 +44,7 @@ def summarize(rows, batch_size, precision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--storage-root", type=Path, required=True)
+    parser.add_argument("--gpu-cost-per-hour", type=positive, help="USD per GPU-hour")
     args = parser.parse_args()
     if not torch.cuda.is_available():
         parser.error("Select a GPU runtime in Colab")
@@ -56,7 +66,10 @@ def main():
                        "--optimizer", "sgd", "--batch-size", str(bs), "--seq-len", "128",
                        "--log-every", "1", "--metrics", "basic", "--data-dir", str(data),
                        "--metrics-dir", str(logs), "--checkpoint-dir", tmp, "--fresh"]
+                if args.gpu_cost_per_hour:
+                    cmd.extend(["--gpu-cost-per-hour", str(args.gpu_cost_per_hour)])
                 overflows = 0
+                started = time.perf_counter()
                 with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
                     for line in proc.stdout:
                         if "Gradient overflow" in line:
@@ -65,8 +78,14 @@ def main():
                             print(line.rstrip(), flush=True)
                 if proc.returncode:
                     raise subprocess.CalledProcessError(proc.returncode, cmd)
+                wall_seconds = time.perf_counter() - started
             log, = logs.glob("training-*.jsonl")
             result = summarize([json.loads(line) for line in log.read_text().splitlines()], bs, precision)
+            result["wall_seconds"] = wall_seconds
+            result["wall_tokens_sec"] = 262144 / wall_seconds
+            if args.gpu_cost_per_hour:
+                result["wall_cost_usd"] = wall_seconds * args.gpu_cost_per_hour / 3600
+                result["wall_cost_per_billion_usd"] = result["wall_cost_usd"] * 1e9 / 262144
             result["overflow_retries"] = overflows
             result["stable"] = result["finite"] and not overflows
             if precision == "fp16":
