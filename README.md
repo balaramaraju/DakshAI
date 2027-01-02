@@ -163,6 +163,82 @@ must fit the context window. Use `--offline` for cached tokenizer access
 in preparation, sampling and generation. Generation recomputes the prefix
 each token. Expect incoherent output from a short smoke test.
 
+## Async checkpoints on RunPod
+
+For a **new invocation** of sequential shard training, add these options
+to the existing training command. Keep the data, checkpoint and metrics
+directories on your persistent mount. Existing synchronous checkpoints
+can resume in async mode and vice versa. Never run two writers against
+the same checkpoint history.
+
+```bash
+--checkpoint-mode async \
+--checkpoint-staging-dir /tmp/dakshai-checkpoints \
+--timing
+```
+
+Use `df -h /tmp /workspace` to check that staging uses local disk and
+the destination is mounted. Without an explicit staging directory,
+async mode uses the operating system's temporary directory. Allow room
+for one full snapshot locally (roughly 12 GB for 1B with FP32 AdamW,
+120 GB for 10B), plus any failed snapshots you kept. Allow room for
+four copies on the volume while rotating three retained checkpoints.
+
+1. **Staged step** means the trainer finished serializing a consistent
+   snapshot locally. Training can continue. This copy is temporary.
+2. A single worker hashes the local file, copies it into a hidden pending
+   directory on the mount, and reads back the copy to verify SHA-256.
+   It writes the progress JSON and COMPLETE marker before renaming the
+   directory. **Saved step** confirms publication. Only then does it rotate
+   history and release the local snapshot.
+3. If the previous transfer is still running at the next boundary, training
+   waits before taking another snapshot. Normal exit and `--stop-after`
+   wait for pending work. Wait for successful exit before terminating a Pod.
+
+The worker attempts a failed copy or checksum mismatch up to three times
+with backoff. On persistent failure training exits with an error and prints
+the retained snapshot path. Fix storage before restarting. Automatic resume
+uses completed persistent history only. If necessary, explicitly select a
+trusted retained file with `--resume /path/to/state.ckpt` on the same Pod.
+A forced shutdown can lose all updates since the last published checkpoint.
+Async mode does not compress files or change single-file mirror behavior.
+
+With `--timing`, use `checkpoint_stage.local_save_s` and `wait_s` for
+blocking time at each save, plus `checkpoint_drain.wait_s` at the end.
+`checkpoint_transfer` reports the background duration, attempts, bytes,
+local hash and successful copy and destination hash times. Transfer time
+overlaps training, so adding it to training time would double count it.
+Compare wall time and tokens/sec against a synchronous control.
+
+## Measuring pilot overhead
+
+For one complete training session, aggregate targets and model FLOPs over
+the sum of interval times. Pass the number of targets processed in this
+invocation, excluding any already present in the restored checkpoint.
+
+```bash
+RUN=/workspace/dakshai/fineweb-2b/training-1b-300m
+python report_training.py "$RUN/metrics/training-20270102T071009Z-698cc3aad2.jsonl" --expected-tokens 50003968
+```
+
+Use `--timing` on a sequential training command to add
+`timing-<session>.jsonl` alongside the usual training metrics. Keep basic
+metrics enabled. Setup includes loading and restoring state after entry
+to main. The first batch is inside the first training interval. Validation
+includes writing its result. Cleanup times the metrics and prefetch shutdown.
+Capture the Unix time immediately after Python exits (before any log inspection)
+and subtract the cleanup event's `unix_time` to estimate remaining process
+teardown. Use the shell's elapsed time for total rental duration.
+
+For each shard checkpoint, `checkpoint_s` includes `serialization_s`
+(torch.save outside file calls, including tensor staging), `volume_write_s`
+(write, flush and close), `checksum_s` (read and SHA-256) and remaining
+metadata, publication and rotation costs. Don't sum the total with its parts.
+Timing uses a Python file writer instead of the default path writer and may
+affect performance. It measures application waits, not physical network time.
+Use the same flag for a local-disk control and keep the main checkpoint
+history on persistent storage.
+
 ## H100 confirmation benchmark
 
 Run `GPU_HOURLY_USD=4.39 bash benchmark_confirm.sh` on the H100 with the
@@ -364,7 +440,8 @@ or roll back to an earlier checkpoint.
 ## Persistent storage for sequential training
 
 Use **Google Drive on Colab** and a **Network Volume on RunPod**. The
-trainer writes directly to the selected mount. Saves are synchronous.
+trainer writes directly to the selected mount by default. For local staging
+and background transfers see [Async checkpoints on RunPod](#async-checkpoints-on-runpod).
 No storage credentials, upload daemon or cloud SDK are required in DakshAI.
 Use one writer per dataset and checkpoint directory.
 

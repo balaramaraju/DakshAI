@@ -1,8 +1,9 @@
 """Next-token training on synthetic data or a flat tensor of token IDs."""
 import argparse
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import math
 import hashlib
 import json
@@ -15,7 +16,7 @@ import torch
 from torch.nn import functional as F
 
 from model.lm import PRESETS, build_model
-from checkpoint import CheckpointManager, digest, read_checkpoint, restore_training, save_checkpoint
+from checkpoint import AsyncCheckpoints, CheckpointManager, digest, read_checkpoint, restore_training, save_checkpoint
 
 
 @contextmanager
@@ -258,6 +259,7 @@ def train_step(model, optimizer, batch, precision="fp32", scaler=None, loss_chun
 
 
 def main():
+    launch = time.perf_counter()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset", choices=PRESETS, default="500m")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
@@ -266,6 +268,8 @@ def main():
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--timing", action="store_true",
+                        help="Record shard checkpoint I/O, validation and trainer lifecycle times")
     parser.add_argument("--loss-chunk-size", type=int, default=0,
                         help="Token rows per output projection and cross-entropy chunk (0 = full)")
     parser.add_argument("--prefetch-batches", type=int, default=3,
@@ -289,6 +293,9 @@ def main():
                         help="Read ROOT/data and save to ROOT/checkpoints on a local or mounted filesystem")
     parser.add_argument("--checkpoint", type=Path, help="Optional single rolling .ckpt file")
     parser.add_argument("--checkpoint-dir", type=Path, help="Local history directory (latest three)")
+    parser.add_argument("--checkpoint-mode", choices=("sync", "async"), default="sync")
+    parser.add_argument("--checkpoint-staging-dir", type=Path,
+                        help="Local SSD directory for async snapshots (default: OS temp directory)")
     parser.add_argument("--save-every", type=int, help="Save every N updates (default 100, per shard with --data-dir)")
     parser.add_argument("--mirror", help="Copy to a file, onedrive:path.ckpt or s3://bucket/key.ckpt")
     source = parser.add_mutually_exclusive_group()
@@ -348,6 +355,10 @@ def main():
         args.checkpoint_dir = args.storage_root / "checkpoints"
         print(f"Storage root: {args.storage_root.resolve()}", flush=True)
     manifest = None
+    if args.checkpoint_mode == "async" and (not args.data_dir or args.benchmark is not None):
+        parser.error("Async checkpoints require sequential shard training outside benchmark mode")
+    if args.checkpoint_staging_dir and args.checkpoint_mode != "async":
+        parser.error("--checkpoint-staging-dir requires --checkpoint-mode async")
     if args.data_dir:
         if (args.tokens or args.steps is not None or args.save_every is not None or
                 args.checkpoint or args.mirror):
@@ -535,10 +546,15 @@ def main():
                 start_step * args.batch_size * args.seq_len * args.grad_accum_steps)
     if args.total_tokens and scheduler.tokens != consumed:
         raise ValueError("Scheduler and checkpoint token counts disagree")
-    with prefetch_batches(source, args.prefetch_batches, device == "cuda") as batches, \
+    transfers = nullcontext()
+    if args.checkpoint_mode == "async":
+        import tempfile
+        transfers = AsyncCheckpoints(manager, args.checkpoint_staging_dir or tempfile.gettempdir())
+    with transfers as uploader, prefetch_batches(source, args.prefetch_batches, device == "cuda") as batches, \
             TrainingMetrics(directory if args.metrics == "basic" else None, args.log_every,
                          device, start_step, consumed, args.preset, args.optimizer) as metrics:
         metrics.info["precision"] = precision
+        metrics.info["checkpoint_mode"] = args.checkpoint_mode
         metrics.info["loss_chunk_size"] = args.loss_chunk_size
         metrics.info["prefetch_batches"] = args.prefetch_batches if manifest else 0
         metrics.info["grad_accum_steps"] = args.grad_accum_steps
@@ -554,13 +570,24 @@ def main():
                       if manifest else start_step * args.grad_accum_steps)
         if args.benchmark:
             metrics.start_benchmark(args.benchmark_warmup)
-        def log_result(kind, result):
+        def log_result(kind, result, at_step=None):
+            index = step if at_step is None else at_step
             directory.mkdir(parents=True, exist_ok=True)
             with (directory / f"{kind}-{metrics.info['session']}.jsonl").open("a", encoding="utf8") as out:
-                print(json.dumps(dict(step=step, **result)), file=out)
-            print(f"{kind} step={step} {json.dumps(result)}", flush=True)
+                print(json.dumps(dict(step=index, **result)), file=out)
+            print(f"{kind} step={index} {json.dumps(result)}", flush=True)
 
+        def report_transfer(result):
+            if args.timing and result is not None:
+                saved_step, stats = result
+                log_result("timing", stats, saved_step)
+
+        if args.timing:
+            step = start_step
+            log_result("timing", dict(event="ready", setup_s=time.perf_counter() - launch))
         for step in range(start_step + 1, end_step + 1):
+            if uploader:
+                report_transfer(uploader.poll())
             metrics.begin()
             group = []
             for _ in range(args.grad_accum_steps):
@@ -603,7 +630,18 @@ def main():
                     progress = dict(dataset_id=manifest["id"], last_completed_shard=done,
                                     next_shard=done + 1, global_step=step, token_offset=cursor,
                                     total_tokens=consumed, shard_sha256=manifest["files"][number-1]["sha256"])
-                    manager.save(model, optimizer, scheduler, step, settings, progress, scaler=scaler)
+                    if uploader:
+                        previous, stage = uploader.save(model, optimizer, scheduler, step,
+                                                        settings, progress, scaler)
+                        report_transfer(previous)
+                        if args.timing:
+                            log_result("timing", stage)
+                    else:
+                        timing = {} if args.timing else None
+                        manager.save(model, optimizer, scheduler, step, settings, progress,
+                                     scaler=scaler, timing=timing)
+                        if args.timing:
+                            log_result("timing", dict(event="checkpoint", **timing))
             elif boundary:
                 if args.checkpoint:
                     save_checkpoint(args.checkpoint, args.mirror, model, optimizer,
@@ -611,8 +649,11 @@ def main():
                 else:
                     manager.save(model, optimizer, scheduler, step, settings, scaler=scaler)
             if evaluate:
+                eval_start = time.perf_counter()
                 log_result("validation", validate(model, validation, args.seq_len, args.batch_size,
                                                   args.eval_batches, precision, args.loss_chunk_size))
+                if args.timing:
+                    log_result("timing", dict(event="validation", validation_s=time.perf_counter()-eval_start))
             if sample:
                 for prompt in args.sample_prompt or ["The solar system consists of", "Water is important because"]:
                     text = generate(model, tokenizer, prompt, max_new_tokens=args.max_new_tokens,
@@ -620,6 +661,15 @@ def main():
                     log_result("samples", dict(prompt=prompt, text=text))
         if args.benchmark:
             metrics.finish_benchmark()
+        if uploader:
+            drain = time.perf_counter()
+            report_transfer(uploader.wait())
+            if args.timing:
+                log_result("timing", dict(event="checkpoint_drain", wait_s=time.perf_counter()-drain))
+        cleanup = time.perf_counter()
+    if args.timing:
+        log_result("timing", dict(event="cleanup", cleanup_s=time.perf_counter()-cleanup,
+                                  main_s=time.perf_counter()-launch, unix_time=time.time()))
 
 
 if __name__ == "__main__":

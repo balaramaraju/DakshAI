@@ -1,10 +1,10 @@
 # How much does it cost to train a 1B-parameter language model from scratch?
 
-**Preliminary results · 992.7M total parameters · 332.9M active matrix weights per token.** The tables cover nine timed updates per run. The 50-update confirmation and 300M-token pilot are pending.
+**992.7M total parameters · 332.9M active matrix weights per token.** After the 50-update H100 confirmation, I trained the first 50 million targets of a 300M pilot. The GPU estimate and the clock on the wall told different stories.
 
 *I benchmarked DakshAI on two rented GPUs to find out how model size, training tokens and batch size shape the bill.*
 
-For DakshAI-1B, I'd estimate **about $20 in GPU rental per billion training tokens** on a single H100 with 2,048-token context. At that rate, 10 billion tokens would take about 46 hours and cost **$201**. If validation, checkpointing and restarts add 20% to the rental time, the estimate rises to **$241**, plus data preparation and storage.
+My best measured configuration for DakshAI-1B projects to **$18.32 in H100 rental per billion training tokens** at a context length of 2,048. At that speed, 10 billion tokens would take about 42 hours and cost **$183**. If validation, checkpointing and restarts add 20% to rental time, that becomes **$220**, plus data preparation and storage.
 
 I got there by measuring how much text the model could process each second. The most surprising part was how much the estimate changed on the very same machine.
 
@@ -12,11 +12,11 @@ The first time I ran DakshAI on an H100, I thought I'd picked the wrong GPU. I t
 
 I was paying almost eight times as much per hour. The model was only running 1.7 times as fast.
 
-Then I changed how much text I sent through the H100 at once. A billion tokens came down to **$19.58**. At that price, I'd happily spend the extra $7 on a 10B-token run to get my results almost 12 days sooner.
+I increased the amount of text I sent through the H100 at once. The estimate fell to $19.58 per billion tokens in the initial sweep. Then I changed how the model computes loss, and the batch that had crashed the H100 became my fastest run.
 
-**I'd rent the H100 for the next 300 million tokens.** I'd start with a context length of 2,048, eight sequences per microbatch and four gradient accumulation steps. That choice puts the first real training run at about **82 minutes and $6.02 in GPU time**. It's a small enough experiment to run now, and it'll answer questions that another afternoon of tuning can't.
+**I'd rent the H100 for the next 300 million tokens.** I'd start with a context length of 2,048, 16 sequences per microbatch, two gradient accumulation steps and 4,096 token rows per loss chunk. That choice puts the first real training run at about **75 minutes and $5.49 in GPU time**. It's a small enough experiment to run now, and it'll answer questions that another afternoon of tuning can't.
 
-My fastest H100 measurements cover less than ten seconds apiece. I'll walk through how I turned those measurements into a cost estimate and how I plan to check it against a real training bill.
+My initial H100 estimates came from samples shorter than ten seconds. I repeated two configurations over a longer window and added two tests to isolate the effect of the loss change.
 
 ## What exactly am I paying to train?
 
@@ -164,11 +164,20 @@ A GPU can spend plenty of time moving tensors, routing tokens or running small m
 
 Probably. I'd keep the current implementation as a baseline and investigate three things in order.
 
-### 1. Check whether the speed holds up
+### 1. Did the speed hold up over 50 updates?
 
 The H100's 1,024 × 16 run took 9.47 seconds for the nine timed updates. That's too short to decide whether the small difference in price per token between GPUs is repeatable.
 
-I'd run 1,024 × 16 and 2,048 × 8 three times each, alternating the order. I'd use 50 updates per run, exclude five warmup updates and compare median throughput, the slowest steps, peak memory and any non-finite losses or gradients. If the 2,048 run stays within 5% of the shorter context and remains stable, I'd keep it. That's my decision threshold for this project.
+I reran both candidates with the original full loss. Each processed 3,276,800 targets over 50 updates. I excluded five warmup updates and timed the remaining 2,949,120 targets. Here's how much the short sweep overstated throughput.
+
+| Context × batch | Initial tokens/s | Longer tokens/s | Change | Timed seconds | Model TFLOPS | MFU | Peak GiB | GPU $/1B |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 × 16 | 62,268 | 59,954 | −3.72% | 49.19 | 128.79 | 13.02% | 57.48 | $20.34 |
+| 2,048 × 8 | 60,773 | 59,497 | −2.10% | 49.57 | 136.79 | 13.83% | 57.49 | $20.50 |
+
+The longer context was only 0.76% slower in this pair of runs. Over 10B tokens, that's an extra $1.56 in GPU time. I'd keep the longer context for the pilot.
+
+There was some drift. At context 2,048, the first timed five-update window averaged 60,611 tokens/sec. The slowest averaged 57,741, and the last averaged 59,117. This is one run per configuration.
 
 ### 2. Profile the vocabulary projection and loss
 
@@ -182,9 +191,24 @@ The model scores every vocabulary entry at every position. The [training loop](h
 
 That matches the failed allocation. On the RTX, the 4,096-token microbatch failed during backward with a 1.96 GiB request. That's also the size of a full FP32 score tensor at that shape, although the RTX traceback doesn't identify the operation.
 
-I added a chunked loss option that projects 4,096 token positions at a time, retaining the full vocabulary for each position. One FP32 score tensor at that size takes 1.96 GiB. Each chunk runs backward immediately. The backbone receives all the hidden-state gradients in one backward pass. Small CPU tests matched the original loss and gradients within FP32 and BF16 tolerances. H100 memory and speed are still unmeasured for this path.
+I added a chunked loss option that projects 4,096 token positions at a time, retaining the full vocabulary for each position. One FP32 score tensor at that size takes 1.96 GiB. Each chunk runs backward immediately. The backbone receives all the hidden-state gradients in one backward pass. Small CPU tests matched the original loss and gradients within FP32 and BF16 tolerances.
 
-The real test is whether a 32,768-token pass with two accumulation steps **beats** the current 16,384-token pass with four. Simply fitting into memory doesn't save money.
+### All four H100 results over 50 updates
+
+Each configuration completed 50 updates. I excluded five from timing, leaving 45 updates and 2,949,120 timed targets per run. I kept 65,536 targets per update throughout. Both chunked runs used 4,096 token rows per loss calculation.
+
+| Context | Batch | Accum. | Loss | Timed seconds | Tokens/s | Model TFLOPS | MFU | Peak GiB | GPU $/1B |
+|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 1,024 | 16 | 4 | Full | 49.19 | 59,954 | 128.79 | 13.02% | 57.48 | $20.34 |
+| 2,048 | 8 | 4 | Full | 49.57 | 59,497 | 136.79 | 13.83% | 57.49 | $20.50 |
+| 2,048 | 8 | 4 | Chunked | 49.90 | 59,097 | 135.87 | 13.74% | 39.98 | $20.63 |
+| 2,048 | 16 | 2 | Chunked | 44.29 | 66,582 | 153.08 | 15.48% | 57.38 | $18.32 |
+
+At batch 8, chunking saved **17.51 GiB (30.45%)** of peak allocated memory. Throughput dipped 0.67%, a difference small enough to check across repeats. The payoff came when I used that space for batch 16. It completed all 50 updates, including 45 timed updates in 44.29 seconds. That's **11.91% faster** than the full-loss batch-8 run and **10.64% cheaper per token**. The 10B-token projection fell from $204.96 to $183.15.
+
+All three runs reported 9.9815 loss and 1.971 gradient norm in the final five-update window at the displayed precision. That's a useful sanity check. The fastest run's nine timed windows ranged from 65,089 to 68,327 tokens/sec. I'll repeat it before using 15.48% MFU as a reference for the 10B model.
+
+The H100 projection also edged below the original RTX figure of $18.90 per billion. The RTX run used shorter context, full loss and a shorter timing window. I'd rerun it with chunking before declaring a winner on cost alone. For the pilot, I'd choose the H100 for its turnaround time.
 
 ### 3. Find out how much time the experts take
 
@@ -194,21 +218,21 @@ I'd profile a few warmed-up updates and look at time in routing, indexing, matri
 
 ## When is more tuning worth paying for?
 
-At 60,773 tokens/sec and $4.39/hour, the arithmetic for 10B tokens is simple.
+At 66,582 tokens/sec and $4.39/hour, the arithmetic for 10B tokens is simple.
 
 ```text
-GPU hours = 10,000,000,000 / 60,772.89 / 3,600 = 45.71
-GPU cost  = 45.71 × $4.39 ≈ $200.66
+GPU hours = 10,000,000,000 / 66,581.60 / 3,600 ≈ 41.72
+GPU cost  = 41.72 × $4.39 ≈ $183.15
 ```
 
 What would an improvement actually buy me?
 
 | Throughput improvement | Projected 10B GPU cost | Savings | H100 time those savings buy |
 |---|---:|---:|---:|
-| Current speed | $200.66 | — | — |
-| 5% faster | $191.10 | $9.56 | 2.18 hours |
-| 10% faster | $182.41 | $18.24 | 4.16 hours |
-| 20% faster | $167.21 | $33.44 | 7.62 hours |
+| Current speed | $183.15 | — | — |
+| 5% faster | $174.43 | $8.72 | 1.99 hours |
+| 10% faster | $166.50 | $16.65 | 3.79 hours |
+| 20% faster | $152.63 | $30.53 | 6.95 hours |
 
 These are scenarios, not measured speedups. On the 300M pilot, even a 20% speedup saves only about **one dollar**. I wouldn't delay the pilot for that. On multiple long runs the savings add up, especially if the change also lets me train at longer context.
 
@@ -220,12 +244,12 @@ Here's how the estimate changes as I train on more text with the 2,048-token H10
 
 | Training targets | GPU hours at benchmark speed | GPU rental | With 20% extra time |
 |---:|---:|---:|---:|
-| 300M | 1.37 | $6.02 | $7.22 |
-| 1B | 4.57 | $20.07 | $24.08 |
-| 2B | 9.14 | $40.13 | $48.16 |
-| 5B | 22.85 | $100.33 | $120.39 |
-| 10B | 45.71 | $200.66 | $240.79 |
-| 20B | 91.42 | $401.31 | $481.57 |
+| 300M | 1.25 | $5.49 | $6.59 |
+| 1B | 4.17 | $18.32 | $21.98 |
+| 2B | 8.34 | $36.63 | $43.96 |
+| 5B | 20.86 | $91.58 | $109.89 |
+| 10B | 41.72 | $183.15 | $219.78 |
+| 20B | 83.44 | $366.30 | $439.56 |
 
 I calculated each row before rounding. The longer runs also need more data. I have 300M training targets ready, and reaching 20B unique tokens would require going beyond the current FineWeb-Edu sample.
 
@@ -241,9 +265,9 @@ I keep the cost of a successful training run separate from the cost of getting t
 | Experiments | Rental cost of smoke tests, benchmark sweeps and failed attempts outside the training run |
 | Other charges | Any separately billed data transfer or evaluation jobs |
 
-For example, if the 10B run takes 54.85 billed hours, the GPU line is about $241. Those hours already include pauses, so I wouldn't add another 20%. I'd add the separately billed items once, checking which ones the provider already includes in the hourly price. I don't have those invoices yet, so the table above stops at GPU rental.
+For example, if the 10B run takes 50.06 billed hours, the GPU line is about $220. Those hours already include pauses, so I wouldn't add another 20%. I'd add the separately billed items once, checking which ones the provider already includes in the hourly price. I don't have those invoices yet, so the table above stops at GPU rental.
 
-## My next run on RunPod
+## How to reproduce the benchmarks
 
 For reproducibility, these were the original sweeps. I ran each command on its corresponding Pod using the same mounted data. The RTX sweep was stopped early.
 
@@ -253,42 +277,105 @@ GPU_HOURLY_USD=0.57 bash benchmark_sweep.sh --profile 24gb --steps 10
 GPU_HOURLY_USD=4.39 bash benchmark_sweep.sh --profile 80gb --steps 10
 ```
 
-The updated checkout includes a four-case H100 confirmation script. The original benchmark commit predates this script. Each run measures 45 updates after five warmup updates, or 2,949,120 timed targets per case.
-
-```bash
-GPU_HOURLY_USD=4.39 bash benchmark_confirm.sh
-```
-
-It tests the original loss at contexts 1,024 and 2,048, repeats 2,048 × 8 with chunking, then retries 2,048 × 16 with chunking. I'll compare median throughput and MFU across three runs and report the range. I'll check five-update windows for drift and extend the run if performance hasn't settled. A future MFU difference on the 10B model needs a separate profile before I attribute it to communication.
-
-For a comparison of just the two original full-loss candidates, this loop alternates their order.
+I used the [four-case confirmation script](https://github.com/balaramaraju/DakshAI/blob/59a329b/benchmark_confirm.sh) from commit `59a329b`. The earlier sweep used `1bf8079`.
 
 ```bash
 cd /workspace/DakshAI
-ROOT=/workspace/dakshai/fineweb-2b
-for round in 1 2 3; do
-  configs=("1024 16" "2048 8")
-  if (( round % 2 == 0 )); then configs=("2048 8" "1024 16"); fi
-  for config in "${configs[@]}"; do
-    read -r SEQ BS <<< "$config"
-    python train.py --storage-root "$ROOT" \
-      --preset 1b --device cuda --precision bf16 --optimizer adamw \
-      --seq-len "$SEQ" --batch-size "$BS" --grad-accum-steps 4 \
-      --prefetch-batches 3 --scheduler cosine \
-      --total-tokens 2000000000 --warmup-tokens 40000000 \
-      --lr 3e-4 --min-lr 3e-5 \
-      --benchmark 50 --benchmark-warmup 5 \
-      --metrics basic --log-every 5 --gpu-cost-per-hour 4.39
-  done
-done
+GPU_HOURLY_USD=4.39 bash benchmark_confirm.sh
 ```
 
-The 2B horizon keeps the confirmation comparable with the original sweep. For a pilot that will become the first 300M tokens of a 10B run, I'd set the intended 10B schedule **before the first training checkpoint**. The trainer can then continue the same schedule as I append shards.
+## The first 50 million tokens took six minutes longer than expected
 
-Before writing up the 10B model, I'll run all three shards with validation every 100 updates and checkpoint saves roughly every 50M targets. I'll restart from a mid-shard checkpoint, check the token offset, optimizer and learning rate, and verify that the run finishes with 300M targets. I'll record elapsed and billed time, validation loss, perplexity and responses to fixed prompts.
+I started at 07:09:54 UTC and stopped deliberately after update 763. The trainer saved a checkpoint at target 50,003,968 in the first shard. The process exited successfully after 1,110.293 seconds. At $4.39/hour, that's **$1.35 of GPU time**, compared with a benchmark prediction of $0.92. This excludes time I spent inspecting the checkpoint after exit.
 
-I'll compute the overhead ratio as **(actual elapsed time / benchmark-predicted training time) − 1** using the same configuration. I'll report the deliberate restart separately so readers can adjust for their expected interruption rate.
+### Where did the extra 47.84% come from?
 
-The number I want at the end is **300 million divided by total elapsed seconds**. At 55,000 tokens/sec, for example, the pilot would take about 91 minutes and cost $6.65 in GPU rental. At 40,000, it would take 125 minutes and cost $9.15. That small difference on a pilot becomes roughly $166 over 20B tokens.
+The checkpoint manager timestamps the directory **before** it serializes the state. The timestamp was 07:23:14.944 UTC. That gives me two windows with roughly one-second precision.
 
-My starting estimate for DakshAI is **$20.07 per billion tokens at benchmark speed**, or **$24.08 with the illustrative 20% time allowance**. After the pilot, I'll replace that allowance with a measured number. I'll divide the GPU bill by the billions of tokens successfully trained, then add the separate project expenses. Alongside that figure, I'll report how much validation loss improved. That's how I'll decide whether another billion tokens is worth paying for.
+| Window | Elapsed | What it includes |
+|---|---:|---|
+| Launch to checkpoint start | ~801 s | Startup, shard verification, 763 training updates and scheduled validation |
+| Checkpoint start to exit | ~309 s | Serialization, volume writes, checksum, publication, final validation and shutdown |
+| Whole process | 1,110.293 s | Both windows |
+
+The benchmark predicted 751 seconds. The first window ran about 50 seconds beyond that, and the final window added another 309 seconds. **(50 + 309) / 751 ≈ 47.8%**. About 86% of the additional elapsed time fell in that final window. Calling all 309 seconds network transfer would overstate what I measured.
+
+I didn't time startup separately. It's already inside the 801 seconds. Faster training intervals can offset some startup time, so even the 50-second difference isn't a startup measurement. A longer run also spreads initialization across more tokens while checkpoint costs recur.
+
+### Which tokens-per-second number should I use?
+
+| Measurement | Tokens/s | Model FLOPs utilization |
+|---|---:|---:|
+| H100 confirmation, 45 timed updates | 66,582 | 15.48% |
+| Ten-update interval ending at 750 | 70,532 | 16.40% |
+| Launch to save, including startup and scheduled validation | ~62,430 | ~14.51% over that window |
+| Full Phase 1 process | 45,037 | Includes time outside training |
+
+The ~62,430 figure is a useful intermediate rate. To isolate training intervals I need the complete session JSONL. The trainer reports the number of targets, elapsed seconds and estimated model FLOPs for each interval. The last interval contains only three updates. Averaging the printed rates would give that short interval too much weight.
+
+```text
+Training throughput = sum(tokens) / sum(interval_seconds)
+Training MFU (%)    = 100 × sum(interval_flops) / (sum(interval_seconds) × 989 × 10^12)
+```
+
+These intervals exclude separately scheduled validation and checkpoint saves but include data waits within an update, including first-batch preparation. A kernel-only measurement needs a GPU trace. I'll use the interval aggregate for sustained training and wall time for rental cost.
+
+### Why did validation loss read 5.1704 twice?
+
+| Update | Reason | Held-out loss | Perplexity |
+|---:|---|---:|---:|
+| 250 | Scheduled | 6.451569 | 633.70 |
+| 750 | Scheduled | 5.170436 | 175.99 |
+| 763 | Stop-triggered | 5.170418 | 175.99 |
+
+The trainer evaluates every 250 updates and again at the requested stop. Only 13 updates separated the last two readings on the same 655,360 held-out targets. The loss changed by about 0.000018, which disappears at four decimal places. That's too short a window to infer a plateau. The table shows the readings available in the console excerpts.
+
+## Before I publish — finish the remaining 249,996,032 targets
+
+The original 300M prediction was 75.1 minutes and $5.49 in H100 rental. With the assumed 20% allowance that became 90.1 minutes and $6.59. I'll keep both predictions for comparison. The first phase alone doesn't tell me the recurring overhead.
+
+### What I'll run
+
+| Setting | Pilot plan |
+|---|---|
+| Dataset | Three verified 100M-target FineWeb-Edu shards on the RunPod Global Volume |
+| Hardware and model | One H100 SXM, DakshAI-1B, BF16 mixed precision, AdamW |
+| Update | 2,048 context × 16 sequences × 2 accumulation steps |
+| Loss and prefetch | 4,096 token rows per loss chunk, three microbatches queued |
+| Learning rate | 40M-token warmup to 0.0003, then cosine decay toward 0.00003 on a 10B-token schedule |
+| Metrics | Training loss, gradient norm, throughput, MFU and memory every 10 updates |
+| Validation | Every 250 updates, 20 batches per evaluation |
+| Checkpoints | At each 50M-target crossing and shard end, retaining the latest three |
+
+I started from fresh weights in a dedicated pilot directory. I chose a 10B-token learning-rate horizon so I can append more shards later without resetting the schedule. This pilot stops after the 300M targets currently available.
+
+Each shard has 48,828 full sequences and a final 256-token tail. The trainer handles that tail separately and finishes accumulation at shard boundaries. That gives **1,527 optimizer updates per shard, or 4,581 in total**.
+
+### How I'll check learning and recovery
+
+1. **Measure learning on unseen text.** Every 250 updates, about 16.38M training targets apart, I'll evaluate the same 655,360 held-out targets from the 1M-target validation file. I'll plot validation loss and perplexity against tokens trained and compare them with training loss. I'll also compare responses to fixed prompts.
+2. **Restart inside the first shard.** The first launch used `--stop-after 763`. I verified the saved offset and completion marker. I'll remove the stop flag, resume from the same directory and check that the next update is 764. I'll record the cost of reading and restoring the checkpoint separately from recurring saves.
+3. **Finish all three shards.** I'll confirm the final count is 300,000,000 targets. I expect 18 regular evaluations through step 4,500 and one final evaluation. The planned stop triggers an additional evaluation at step 763, for **20 evaluations** in this pilot. I'll separate the extra evaluation and restart from routine overhead.
+
+### What I'll compare with the bill
+
+For the five remaining saves I'll measure time spent serializing tensors, waiting on the volume's file operations, reading and hashing the checkpoint, and publishing and rotating files. I'll time validation and cleanup separately. A buffered write can return before the storage service finishes its work. To distinguish local disk from network storage, I'd repeat a representative save on local disk with the same timing instrumentation. If writes and checksum reads dominate, I'll test background transfer. If serialization dominates, moving just the transfer off the training thread won't recover most of that time.
+
+I'll time both launches from initialization through the final checkpoint, including data verification, validation and saves. I'll record the gap between launches separately and include it in rental cost if the Pod stayed billed.
+
+```text
+End-to-end tokens/sec = 300,000,000 / total elapsed seconds
+Overhead (%)          = 100 × (elapsed seconds / benchmark-predicted seconds − 1)
+GPU rental            = billed GPU hours × $4.39
+GPU cost per 1B       = pilot GPU rental / 0.3
+```
+
+| Pilot measurement | Benchmark projection | What I'll record before publishing |
+|---|---:|---|
+| Throughput | 66,582 tokens/sec | End-to-end rate across all three shards |
+| Elapsed time | 75.1 minutes | Wall time and a breakdown of pauses |
+| GPU rental | $5.49 | Billed GPU hours and charge |
+| Operational overhead | 20% illustrative allowance | Measured ratio with and without the planned interruption |
+| Learning | Unknown | First and final validation loss, perplexity and sample outputs |
+
+The question I want to answer in the published post is how much learning I got for each dollar. I'll replace the allowance with the measured pilot overhead and show how that changes the 10B-token estimate. For a future 10B-parameter model, I'll measure checkpoint and restart costs again before carrying over any of these assumptions.

@@ -1,5 +1,6 @@
 """Local checkpoint history and explicit single-file checkpoint helpers."""
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import warnings
 
 import torch
@@ -47,7 +49,9 @@ class CheckpointManager:
             raise ValueError("No valid checkpoint remains. Use --fresh to start over.")
         return None
 
-    def save(self, model, optimizer, scheduler, step, settings, progress=None, scaler=None):
+    def save(self, model, optimizer, scheduler, step, settings, progress=None, scaler=None,
+             timing=None):
+        started = time.perf_counter()
         self.root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         folder = self.root / f"checkpoint-{stamp}-step-{step:09d}"
@@ -55,15 +59,28 @@ class CheckpointManager:
         try:
             path = tmp / "state.ckpt"
             save_checkpoint(path, None, model, optimizer, scheduler, step, settings,
-                            announce=False, progress=progress, scaler=scaler)
+                            announce=False, progress=progress, scaler=scaler, timing=timing)
+            before_hash = time.perf_counter()
             meta = dict(step=step, utc=stamp, sha256=digest(path))
-            if progress:
-                (tmp / "dataset_state.json").write_text(json.dumps(progress, indent=2), encoding="utf8")
-            (tmp / "COMPLETE").write_text(json.dumps(meta), encoding="utf8")
-            tmp.rename(folder)
+            if timing is not None:
+                timing.update(checksum_s=time.perf_counter() - before_hash,
+                              checkpoint_bytes=path.stat().st_size)
+            self._publish(tmp, folder, meta, progress)
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp)
+        self._rotate(folder, step)
+        if timing is not None:
+            timing["checkpoint_s"] = time.perf_counter() - started
+
+    @staticmethod
+    def _publish(tmp, folder, meta, progress):
+        if progress:
+            (tmp / "dataset_state.json").write_text(json.dumps(progress, indent=2), encoding="utf8")
+        (tmp / "COMPLETE").write_text(json.dumps(meta), encoding="utf8")
+        tmp.rename(folder)
+
+    def _rotate(self, folder, step):
         print(f"Saved step {step} to {folder / 'state.ckpt'}", flush=True)
         for old in self.entries()[3:]:
             if old == folder or {p.name for p in old.iterdir()} - {"state.ckpt", "COMPLETE", "dataset_state.json"}:
@@ -72,6 +89,91 @@ class CheckpointManager:
             (old / "state.ckpt").unlink(missing_ok=True)
             (old / "dataset_state.json").unlink(missing_ok=True)
             old.rmdir()
+
+
+class AsyncCheckpoints:
+    """One immutable local snapshot at a time. Only the main thread touches tensors."""
+
+    def __init__(self, manager, staging):
+        self.manager = manager
+        self.staging = Path(staging)
+        self.pending = None
+
+    def __enter__(self):
+        self.staging.mkdir(parents=True, exist_ok=True)
+        if self.staging.resolve() == self.manager.root.resolve():
+            raise ValueError("Use a separate local checkpoint staging directory")
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint-copy")
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.wait()
+        finally:
+            self.pool.shutdown(wait=True)
+
+    def wait(self):
+        if self.pending is not None:
+            future, self.pending = self.pending, None
+            return future.result()
+
+    def poll(self):
+        if self.pending is not None and self.pending.done():
+            return self.wait()
+
+    def save(self, model, optimizer, scheduler, step, settings, progress, scaler=None):
+        # Never queue a second large file behind a slow volume.
+        started = time.perf_counter()
+        previous = self.wait()
+        ready = time.perf_counter()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        local = Path(tempfile.mkdtemp(prefix=f"step-{step}-", dir=self.staging))
+        path = local / "state.ckpt"
+        try:
+            save_checkpoint(path, None, model, optimizer, scheduler, step, settings,
+                            announce=False, progress=progress, scaler=scaler)
+        except BaseException:
+            shutil.rmtree(local, ignore_errors=True)
+            raise
+        print(f"Staged step {step} at {path}; persistent save pending", flush=True)
+        self.pending = self.pool.submit(self._transfer, path, step, stamp, dict(progress))
+        return previous, dict(event="checkpoint_stage", wait_s=ready-started,
+                              local_save_s=time.perf_counter()-ready)
+
+    def _transfer(self, path, step, stamp, progress):
+        started = time.perf_counter()
+        root = self.manager.root
+        folder = root / f"checkpoint-{stamp}-step-{step:09d}"
+        try:
+            checksum = digest(path)
+            stats = dict(event="checkpoint_transfer", checkpoint_bytes=path.stat().st_size,
+                         local_hash_s=time.perf_counter()-started)
+            meta = dict(step=step, utc=stamp, sha256=checksum)
+            for attempt in range(1, 4):
+                try:
+                    root.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
+                        dest = Path(tmp) / "state.ckpt"
+                        begin = time.perf_counter()
+                        shutil.copyfile(path, dest)
+                        copied = time.perf_counter()
+                        if digest(dest) != checksum:
+                            raise OSError("Checkpoint copy checksum mismatch")
+                        stats.update(attempts=attempt, volume_copy_s=copied-begin,
+                                     volume_hash_s=time.perf_counter()-copied)
+                        self.manager._publish(Path(tmp), folder, meta, progress)
+                    break
+                except OSError as error:
+                    if attempt == 3:
+                        raise
+                    warnings.warn(f"Step {step} transfer failed ({error}), retrying")
+                    time.sleep(2 ** (attempt - 1))
+            self.manager._rotate(folder, step)
+        except Exception as error:
+            raise RuntimeError(f"Step {step} persistence failed; snapshot retained at {path}") from error
+        shutil.rmtree(path.parent)
+        stats["transfer_s"] = time.perf_counter() - started
+        return step, stats
 
 
 def atomic_write(path, write):
@@ -101,8 +203,34 @@ def onedrive_copy(source, destination):
                     str(destination)], check=True)
 
 
+def _timed_save(state, path, timing):
+    # Keep torch.save on the destination volume. Measure caller-visible file
+    # waits, including final flush/close, not network transit or server durability.
+    class Writer:
+        seconds = 0.0
+
+        def write(self, data):
+            start = time.perf_counter()
+            size = stream.write(data)
+            self.seconds += time.perf_counter() - start
+            return size
+
+        def flush(self):
+            start = time.perf_counter()
+            stream.flush()
+            self.seconds += time.perf_counter() - start
+
+    writer = Writer()
+    with path.open("wb") as stream:
+        start = time.perf_counter()
+        torch.save(state, writer)
+        end = time.perf_counter()
+    timing.update(serialization_s=end - start - writer.seconds,
+                  volume_write_s=writer.seconds + (time.perf_counter() - end))
+
+
 def save_checkpoint(path, mirror, model, optimizer, scheduler, step, settings, announce=True,
-                    progress=None, scaler=None):
+                    progress=None, scaler=None, timing=None):
     state = dict(version=1, settings=settings, step=step, model=model.state_dict(),
                  optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
                  cpu_rng=torch.get_rng_state(),
@@ -111,7 +239,10 @@ def save_checkpoint(path, mirror, model, optimizer, scheduler, step, settings, a
         state["scaler"] = scaler.state_dict()
     if progress:
         state["dataset_state"] = progress
-    atomic_write(path, lambda tmp: torch.save(state, tmp))
+    if timing is None:
+        atomic_write(path, lambda tmp: torch.save(state, tmp))
+    else:
+        atomic_write(path, lambda tmp: _timed_save(state, tmp, timing))
     if announce:
         print(f"Saved step {step} to {path}", flush=True)
     if not mirror:

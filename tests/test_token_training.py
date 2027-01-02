@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import torch
 
 import train
+from report_training import summarize
 from checkpoint import CheckpointManager, digest
 
 
@@ -118,6 +120,97 @@ class TokenTrainingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid shard"):
                 next(batches)
 
+    def test_timed_checkpoint_and_report(self):
+        self.job("pilot", "--timing", "--log-every", "1")
+        def rows(kind):
+            path, = (self.root/"metrics").glob(kind+"-*.jsonl")
+            return [json.loads(line) for line in path.read_text().splitlines()]
+        ready, save, cleanup = rows("timing")
+        self.assertGreater(save["checkpoint_bytes"], 0)
+        self.assertGreaterEqual(save["checkpoint_s"], sum(save[k] for k in
+                                ("volume_write_s", "serialization_s", "checksum_s")))
+        self.assertEqual(self.read("pilot")["step"], 2)
+        records = rows("training")
+        for row in records:
+            row.update(peak_tflops=1, gpu_count=1, interval_flops=10**11)
+        records[0]["interval_seconds"], records[1]["interval_seconds"] = 1, 2
+        report = summarize(records, 21)
+        self.assertEqual(report["tokens_per_sec"], 7)
+        self.assertAlmostEqual(report["mfu_percent"], 20/3)
+        with self.assertRaises(ValueError):
+            summarize(records[1:])
+
     def test_schedule(self):
         for pos, expected in [(5, .5), (10, 1.), (55, .55), (100, .1)]:
             self.assertAlmostEqual(train.token_lr(pos, 100, 10, 1., .1, "cosine"), expected)
+
+    def async_job(self, *flags):
+        self.job("remote", "--checkpoint-mode", "async", "--checkpoint-staging-dir",
+                 str(self.root/"ssd"), "--checkpoint-every-tokens", "14", *flags)
+
+    def test_async_overlaps_training_and_drains(self):
+        started, release = Event(), Event()
+        copy, update = shutil.copyfile, train.train_step
+        seen = []
+        def slow_copy(src, dst):
+            started.set()
+            self.assertTrue(release.wait(10))
+            return copy(src, dst)
+
+        def train_while_copying(*args):
+            if seen:
+                self.assertTrue(started.wait(10))
+                self.assertFalse(CheckpointManager(self.root/"remote").entries())
+            result = update(*args)
+            if seen:
+                release.set()
+            seen.append(True)
+            return result
+
+        with patch("checkpoint.shutil.copyfile", slow_copy), patch.object(train, "train_step", train_while_copying):
+            self.async_job("--timing")
+        folders = CheckpointManager(self.root/"remote").entries()
+        self.assertEqual(len(folders), 2)
+        self.assertFalse(list((self.root/"ssd").iterdir()))
+        self.job("reference", "--stop-after", "1")
+        early = torch.load(CheckpointManager.verify(folders[1]), weights_only=True)
+        for key in ("model", "optimizer", "scheduler", "cpu_rng"):
+            torch.testing.assert_close(early[key], self.read("reference")[key], rtol=0, atol=0)
+        self.assertEqual(self.read("remote")["step"], 2)
+        log, = (self.root/"metrics").glob("timing-*.jsonl")
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([e["step"] for e in events if e["event"] == "checkpoint_transfer"], [1, 2])
+
+    def test_async_retry_resume_and_rotation(self):
+        copy = shutil.copyfile
+        attempts = []
+        def corrupt_first(src, dst):
+            attempts.append(True)
+            if len(attempts) == 1:
+                return dst.write_bytes(b"corrupt")
+            return copy(src, dst)
+
+        with patch("checkpoint.shutil.copyfile", corrupt_first), patch("checkpoint.time.sleep"), \
+                self.assertWarnsRegex(UserWarning, "checksum mismatch"):
+            self.async_job("--stop-after", "1")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.read("remote")["dataset_state"]["token_offset"], 16)
+        self.append()
+        self.async_job()
+        self.job("reference")
+        self.assertEqual(len(CheckpointManager(self.root/"remote").entries()), 3)
+        self.assertEqual(self.read("remote")["dataset_state"], self.read("reference")["dataset_state"])
+        for key in ("model", "optimizer", "scheduler"):
+            torch.testing.assert_close(self.read("remote")[key], self.read("reference")[key], rtol=0, atol=0)
+
+    def test_async_failure_retains_snapshot_and_prior_history(self):
+        self.job("remote", "--stop-after", "1")
+        with patch("checkpoint.shutil.copyfile", side_effect=OSError("offline")) as copy, \
+                patch("checkpoint.time.sleep"), self.assertWarns(UserWarning), \
+                self.assertRaisesRegex(RuntimeError, "snapshot retained"):
+            self.async_job()
+        self.assertEqual(copy.call_count, 3)
+        self.assertEqual(self.read("remote")["step"], 1)
+        staged, = (self.root/"ssd").glob("*/state.ckpt")
+        self.assertEqual(torch.load(staged, weights_only=True)["step"], 2)
+        self.assertFalse(list((self.root/"remote").glob(".pending-*")))
