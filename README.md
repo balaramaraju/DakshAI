@@ -163,6 +163,40 @@ must fit the context window. Use `--offline` for cached tokenizer access
 in preparation, sampling and generation. Generation recomputes the prefix
 each token. Expect incoherent output from a short smoke test.
 
+## Interactive inference
+
+Run from the repository root with the training tokenizer available. After
+training exits, select the latest verified checkpoint from the pilot history.
+
+```bash
+RUN=/workspace/dakshai/fineweb-2b/training-1b-300m
+python generate.py --checkpoint-dir "$RUN/checkpoints" --device cuda --max-new-tokens 80
+```
+
+Alternatively, `--storage-root "$RUN"` searches the same checkpoints folder.
+For a specific snapshot, pass its completed directory or its `state.ckpt`.
+For example, after the pilot completes:
+
+```bash
+python generate.py --checkpoint "$RUN"/checkpoints/checkpoint-*-step-000004581 --greedy
+```
+
+The model and tokenizer load once. Type a question and press Enter. Each
+question uses a fresh `Question: ...` / `Answer:` prompt. No chat history
+is sent to the model. The base model may continue the text or invent answers.
+Use `/complete` for a direct continuation and `/exit` to quit.
+
+```text
+You> What is photosynthesis?
+You> /complete Photosynthesis is the process by which
+You> /exit
+```
+
+The session stays on the chosen checkpoint until restarted. Add `--offline`
+if the training tokenizer is already in the Hugging Face cache. Otherwise
+use a logged-in account with access to the tokenizer. For a single raw
+completion including the original prompt, keep using `--prompt "Text here"`.
+
 ## Check expert allocation after the 300M pilot
 
 After the final checkpoint is published, run from the repository root.

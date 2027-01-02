@@ -70,11 +70,13 @@ def load_tokenizer(offline=False, expected_hash=None):
 
 
 def generate(model, tokenizer, prompt, max_new_tokens=64, temperature=0.8,
-             top_k=50, top_p=0.9, seed=42, greedy=False, precision="fp32"):
+             top_k=50, top_p=0.9, seed=42, greedy=False, precision="fp32",
+             completion_only=False):
     if not (max_new_tokens > 0 and temperature > 0 and top_k >= 0 and 0 < top_p <= 1):
         raise ValueError("Invalid generation limits or sampling parameters")
     ids = [tokenizer.token_to_id("<|begin_of_text|>")]
     ids.extend(tokenizer.encode(prompt, add_special_tokens=False).ids)
+    start = len(ids) if completion_only else 1
     eos = tokenizer.token_to_id("<|end_of_text|>")
     limit = model.backbone.layers[0].attention.max_seq_len
     if len(ids) + max_new_tokens > limit:
@@ -99,4 +101,4 @@ def generate(model, tokenizer, prompt, max_new_tokens=64, temperature=0.8,
             if token == eos:
                 break
             ids.append(token)
-    return tokenizer.decode(ids[1:], skip_special_tokens=True)
+    return tokenizer.decode(ids[start:], skip_special_tokens=True)
