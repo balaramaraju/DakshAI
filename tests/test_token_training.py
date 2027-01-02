@@ -140,6 +140,21 @@ class TokenTrainingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(records[1:])
 
+    def test_interval_only_skips_shard_end_and_preserves_origin_on_resume(self):
+        self.job("interval", "--total-tokens", "63")
+        self.append()
+        self.append()
+        flags = ("--total-tokens", "63", "--checkpoint-every-tokens", "22",
+                 "--checkpoint-interval-only", "--checkpoint-mode", "async",
+                 "--checkpoint-staging-dir", str(self.root/"ssd"))
+        self.job("interval", *flags, "--stop-after", "3")
+        self.assertEqual(self.read("interval")["dataset_state"]["checkpoint_origin"], 21)
+        self.job("interval", *flags)
+        entries = CheckpointManager(self.root/"interval").entries()
+        # Threshold 21+22=43 falls after shard end 42. Next full update ends at 58.
+        self.assertEqual([json.loads((p/"dataset_state.json").read_text())["total_tokens"]
+                          for p in entries], [63, 58, 37])
+
     def test_schedule(self):
         for pos, expected in [(5, .5), (10, 1.), (55, .55), (100, .1)]:
             self.assertAlmostEqual(train.token_lr(pos, 100, 10, 1., .1, "cosine"), expected)

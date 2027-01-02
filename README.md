@@ -163,6 +163,33 @@ must fit the context window. Use `--offline` for cached tokenizer access
 in preparation, sampling and generation. Generation recomputes the prefix
 each token. Expect incoherent output from a short smoke test.
 
+## Check expert allocation after the 300M pilot
+
+After the final checkpoint is published, run from the repository root.
+The command requires exactly one matching completed checkpoint directory.
+
+```bash
+ROOT=/workspace/dakshai/fineweb-2b
+RUN="$ROOT/training-1b-300m"
+python audit_routing.py --checkpoint "$RUN"/checkpoints/checkpoint-*-step-000004581 \
+  --data-dir "$ROOT/data" --expected-tokens 300000000 \
+  --output "$RUN/metrics/routing-300m-$(date -u +%Y%m%d-%H%M%S).json"
+```
+
+This replays 20 microbatches from the start of validation and 20 from
+the last full training batches of the completed shard. Each sample has
+four five-batch windows. For the pilot that's 655,360 tokens per sample.
+The frozen checkpoint uses its saved routing bias. Checkpoints omit past
+assignment counts, so the report describes current routing on these inputs.
+
+For each layer, two assignments per token across 16 routed experts gives
+6.25% of assignments per expert under uniform routing. The shared expert is
+excluded. CV is the population standard deviation divided by mean count.
+The JSON has per-window counts and aggregate assignment percentages in
+expert order. REVIEW flags a layer/expert below half or above 1.5 times
+the mean in every window on both samples. This is a diagnostic heuristic.
+Check other data and earlier checkpoints before changing the router.
+
 ## Async checkpoints on RunPod
 
 For a **new invocation** of sequential shard training, add these options
@@ -328,12 +355,17 @@ rate for cost estimates.
 Start training in the same Bash session. Rerun this command to resume.
 
 ```bash
-"${RUN[@]}" --checkpoint-every-tokens 50000000 --eval-every 100 --eval-batches 20
+"${RUN[@]}" --checkpoint-every-tokens 250000000 --checkpoint-interval-only --eval-every 250 --eval-batches 20
 ```
 
-Each full update processes 65,536 targets. The trainer saves at the first
-completed update crossing each global 50M boundary (first save at 50,003,968)
-and at shard ends. Only the latest three checkpoints are retained.
+Each full update processes 65,536 targets. With `--checkpoint-interval-only`,
+the trainer saves every 250M additional targets at the next completed
+update, skipping intermediate shard boundaries. It still saves at a planned
+stop or end of data. Only the latest three checkpoints are retained.
+When switching an existing run to this mode, keep its original training
+settings and checkpoint directory. For example, resuming from 300M sets
+targets of 550M, 800M and 1.05B. The origin persists across pauses and
+appended shards until the interval changes. This also works with async saves.
 The three shards take 4,578 updates including shorter final groups.
 
 `--total-tokens` sets the learning-rate horizon. The trainer stops when
@@ -419,7 +451,7 @@ aside and rerun preparation. Use one preparer per folder.
 | `checkpoints/<run>/checkpoint-*/state.ckpt` | Authoritative training progress stored with model, optimizer, scheduler and random state. |
 
 The trainer makes one sequential pass through the shards listed at startup.
-It saves after every completed shard and retains the latest three local
+By default it saves after every completed shard and retains the latest three local
 checkpoints. If all shards are complete, it exits. Append another shard
 and rerun to continue. Preparation can be ahead of training. Keep the
 original manifest, and retain older token files if you might start fresh

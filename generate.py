@@ -10,12 +10,14 @@ from evaluation import generate, load_tokenizer
 from model.lm import build_model
 
 
-def load_model(path, device, verified=False):
+def load_model(path, device, verified=False, expected_progress=None):
     if path.is_dir():
         path = CheckpointManager.verify(path)
     elif not verified and path.name == "state.ckpt" and (path.parent / "COMPLETE").exists():
         CheckpointManager.verify(path.parent)
     state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    if expected_progress is not None and state.get("dataset_state") != expected_progress:
+        raise ValueError("Checkpoint progress differs from dataset_state.json")
     settings = state["settings"]
     model = build_model(settings["config"], "meta", torch.float32)
     model.load_state_dict(state["model"], assign=True)

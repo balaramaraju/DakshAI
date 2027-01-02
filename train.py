@@ -303,6 +303,8 @@ def main():
     source.add_argument("--fresh", "-fresh", action="store_true", help="Ignore existing checkpoints")
     parser.add_argument("--stop-after", type=int, help="Pause at this absolute step and save")
     parser.add_argument("--checkpoint-every-tokens", type=int, help="Shard-mode global target interval")
+    parser.add_argument("--checkpoint-interval-only", action="store_true",
+                        help="Count intervals from first use, skip shard saves, always save at stop/end")
     parser.add_argument("--benchmark", "--benchmark-steps", nargs="?", type=int, const=100,
                         help="Run N fresh optimizer updates without checkpoint I/O (default 100)")
     parser.add_argument("--benchmark-warmup", type=int, help="Updates omitted from benchmark statistics")
@@ -330,6 +332,8 @@ def main():
         args.fresh = True
     elif args.benchmark_warmup is not None:
         parser.error("--benchmark-warmup requires --benchmark")
+    if args.checkpoint_interval_only and args.checkpoint_every_tokens is None:
+        parser.error("--checkpoint-interval-only requires --checkpoint-every-tokens")
     if args.checkpoint_every_tokens is not None and args.checkpoint_every_tokens < 1:
         parser.error("--checkpoint-every-tokens must be positive")
     if args.total_tokens is not None:
@@ -503,11 +507,18 @@ def main():
                 verified = True
     start_step = 0
     offset = 0
+    interval = args.checkpoint_every_tokens
+    origin = 0
     if args.resume:
         state = read_checkpoint(args.resume, settings, verified=verified)
         start_step = state["step"]
         if manifest:
             completed, offset = resume_cursor(state["dataset_state"], start_step, manifest, per_shard, args)
+            if args.checkpoint_interval_only:
+                cursor = state["dataset_state"]
+                origin = completed * manifest["shard_size"] + offset
+                if cursor.get("checkpoint_interval") == interval:
+                    origin = cursor["checkpoint_origin"]
         print(f"Resuming {args.resume} after step {start_step}", flush=True)
         if start_step >= (args.stop_after or args.steps):
             print("Run already complete for requested range")
@@ -613,10 +624,14 @@ def main():
                 scheduler.step()
             micro_step += len(group)
             metrics.info["micro_step"] = micro_step
-            interval = args.checkpoint_every_tokens
-            crossed = interval and (consumed + targets) // interval > consumed // interval
+            since_origin = consumed - origin
+            crossed = interval and (since_origin + targets) // interval > since_origin // interval
             consumed += targets
-            boundary = step == end_step or (last or crossed if manifest else step % args.save_every == 0)
+            if manifest:
+                scheduled = (last and not args.checkpoint_interval_only) or crossed
+            else:
+                scheduled = step % args.save_every == 0
+            boundary = step == end_step or scheduled
             evaluate = args.eval_every and (step % args.eval_every == 0 or step == end_step)
             sample = args.sample_every and (step % args.sample_every == 0 or step == end_step)
             metrics.record(step, loss, norm, lr, targets,
@@ -630,6 +645,8 @@ def main():
                     progress = dict(dataset_id=manifest["id"], last_completed_shard=done,
                                     next_shard=done + 1, global_step=step, token_offset=cursor,
                                     total_tokens=consumed, shard_sha256=manifest["files"][number-1]["sha256"])
+                    if args.checkpoint_interval_only:
+                        progress.update(checkpoint_interval=interval, checkpoint_origin=origin)
                     if uploader:
                         previous, stage = uploader.save(model, optimizer, scheduler, step,
                                                         settings, progress, scaler)
