@@ -163,6 +163,22 @@ must fit the context window. Use `--offline` for cached tokenizer access
 in preparation, sampling and generation. Generation recomputes the prefix
 each token. Expect incoherent output from a short smoke test.
 
+## H100 confirmation benchmark
+
+Run `GPU_HOURLY_USD=4.39 bash benchmark_confirm.sh` on the H100 with the
+prepared volume mounted. Override the example hourly rate as needed. The
+optional first argument is the storage root. Results go to
+`ROOT/benchmark-confirm/<run>/`. Each test uses 50 updates, 5 excluded and
+45 timed. Repeat for independent measurements.
+
+The first two configurations use the original full loss at contexts 1024 and
+2048. At 2048 the script repeats batch 8 with `--loss-chunk-size 4096`
+and attempts batch 16 with the same chunk size. This caps token rows per
+output projection and cross-entropy call in training and validation. Zero
+(default) keeps the full output. Chunking can change rounding and runtime.
+Fitting a larger batch is not guaranteed. All four tests keep 65,536 targets
+per update. The benchmark skips checkpoint saves and validation.
+
 ## RunPod batch and sequence length sweep
 
 Run `bash benchmark_sweep.sh` from the repository on a BF16-capable GPU.

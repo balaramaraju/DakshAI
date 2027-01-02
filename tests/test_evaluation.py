@@ -17,6 +17,35 @@ def tiny():
 
 
 class EvaluationTests(TestCase):
+    def test_chunked_loss_and_gradients(self):
+        torch.manual_seed(17)
+        group = [torch.arange(12).reshape(2, 6), torch.tensor([[7, 2, 3]])]
+        for precision, tol in (("fp32", 2e-6), ("bf16", 0.003)):
+            reference = tiny()
+            chunked = copy.deepcopy(reference)
+            sizes = []
+            chunked.lm_head.register_forward_pre_hook(lambda _, args: sizes.append(len(args[0])))
+            def update(model, size):
+                opt = torch.optim.SGD(model.parameters(), lr=0.01)
+                return train_step(model, opt, group, precision, loss_chunk_size=size)
+            expected = update(reference, 0)
+            actual = update(chunked, 3)
+            self.assertEqual(sizes, [3, 3, 3, 1, 2])
+            torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
+            for p, q in zip(reference.parameters(), chunked.parameters()):
+                torch.testing.assert_close(p.grad, q.grad, atol=tol, rtol=tol)
+                torch.testing.assert_close(p, q, atol=tol, rtol=tol)
+            for a, b in zip(reference.buffers(), chunked.buffers()):
+                torch.testing.assert_close(a, b)
+
+    def test_chunked_validation_tail(self):
+        model = tiny()
+        args = (model, torch.arange(16), 4, 2, 10, "fp32")
+        full = validate(*args)
+        split = validate(*args, loss_chunk_size=3)
+        self.assertEqual(split["tokens"], 15)
+        self.assertAlmostEqual(split["loss"], full["loss"], places=5)
+
     def test_partition_preserves_cursor(self):
         docs = [str(i) for i in range(3000)] + ["42"]
         train = list(split_documents(docs, False))

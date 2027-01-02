@@ -20,7 +20,7 @@ def evaluating(model, precision):
         model.train(training)
 
 
-def validate(model, tokens, seq_len, batch_size, max_batches, precision):
+def validate(model, tokens, seq_len, batch_size, max_batches, precision, loss_chunk_size=0):
     with evaluating(model, precision) as device:
         total = torch.zeros((), device=device)
         count = 0
@@ -32,10 +32,18 @@ def validate(model, tokens, seq_len, batch_size, max_batches, precision):
             rows = min(batch_size, remaining // length)
             n = rows * length
             batch = tokens[count:count+n+1].unfold(0, length+1, length).to(device)
-            logits = model(batch[:, :-1])
-            total += F.cross_entropy(logits.float().flatten(0, 1),
-                                     batch[:, 1:].reshape(-1), reduction="sum")
-            del logits
+            labels = batch[:, 1:].reshape(-1)
+            if loss_chunk_size:
+                hidden = model.hidden_states(batch[:, :-1]).flatten(0, 1)
+                for i in range(0, n, loss_chunk_size):
+                    rows_slice = slice(i, i + loss_chunk_size)
+                    total += F.cross_entropy(model.lm_head(hidden[rows_slice]).float(),
+                                             labels[rows_slice], reduction="sum")
+                del hidden
+            else:
+                logits = model(batch[:, :-1])
+                total += F.cross_entropy(logits.float().flatten(0, 1), labels, reduction="sum")
+                del logits
             count += n
         if not count:
             raise ValueError("Validation needs at least one target")

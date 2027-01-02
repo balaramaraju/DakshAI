@@ -21,8 +21,11 @@ class DakshAIForCausalLM(nn.Module):
         self.backbone = DakshAI(width=width, **kwargs)
         self.lm_head = nn.Linear(width, vocab_size, bias=False)
 
+    def hidden_states(self, ids):
+        return self.backbone(self.embedding(ids))
+
     def forward(self, ids):
-        return self.lm_head(self.backbone(self.embedding(ids)))
+        return self.lm_head(self.hidden_states(ids))
 
 
 def build_model(config, device, dtype):

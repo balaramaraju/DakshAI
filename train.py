@@ -189,7 +189,33 @@ def weight_dtype(device, adam, precision="auto"):
     return torch.bfloat16
 
 
-def train_step(model, optimizer, batch, precision="fp32", scaler=None):
+def chunked_backward(model, micro, targets, chunk_size, precision, scaler):
+    """Backpropagate one token chunk at a time, then the backbone once."""
+    dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+    enabled = precision in ("fp16", "bf16")
+    with torch.autocast(micro.device.type, dtype=dtype, enabled=enabled):
+        hidden = model.hidden_states(micro[:, :-1]).flatten(0, 1)
+    labels = micro[:, 1:].reshape(-1)
+    grad = torch.empty_like(hidden)
+    loss = torch.zeros((), device=micro.device, dtype=torch.float32)
+    for start in range(0, len(labels), chunk_size):
+        rows = slice(start, start + chunk_size)
+        # Keep the full vocabulary for each token. Detach only at the head
+        # boundary so each chunk's logits and loss graph can be freed immediately.
+        x = hidden[rows].detach().requires_grad_()
+        with torch.autocast(micro.device.type, dtype=dtype, enabled=enabled):
+            logits = model.lm_head(x)
+        part = F.cross_entropy(logits.float(), labels[rows], reduction="sum") / targets
+        del logits
+        loss.add_(part.detach())
+        (part if scaler is None else scaler.scale(part)).backward()
+        grad[rows].copy_(x.grad)
+    # grad already includes the optional FP16 scale and whole-group normalization.
+    hidden.backward(grad)
+    return loss
+
+
+def train_step(model, optimizer, batch, precision="fp32", scaler=None, loss_chunk_size=0):
     model.train()
     group = [batch] if isinstance(batch, torch.Tensor) else batch
     targets = sum(b.size(0) * (b.size(1) - 1) for b in group)
@@ -198,6 +224,9 @@ def train_step(model, optimizer, batch, precision="fp32", scaler=None):
         optimizer.zero_grad(set_to_none=True)
         loss = 0
         for micro in group:
+            if loss_chunk_size:
+                loss = loss + chunked_backward(model, micro, targets, loss_chunk_size, precision, scaler)
+                continue
             with torch.autocast(micro.device.type, dtype=amp_dtype, enabled=precision in ("fp16", "bf16")):
                 logits = model(micro[:, :-1])
             part = F.cross_entropy(logits.float().flatten(0, 1), micro[:, 1:].reshape(-1),
@@ -237,6 +266,8 @@ def main():
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--loss-chunk-size", type=int, default=0,
+                        help="Token rows per output projection and cross-entropy chunk (0 = full)")
     parser.add_argument("--prefetch-batches", type=int, default=3,
                         help="Queued shard microbatches (0 disables background reads)")
     parser.add_argument("--eval-every", type=int, default=0)
@@ -276,6 +307,8 @@ def main():
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--metrics-dir", type=Path, help="Override metrics output directory")
     args = parser.parse_args()
+    if args.loss_chunk_size < 0:
+        parser.error("--loss-chunk-size must be nonnegative")
     if args.prefetch_batches < 0:
         parser.error("--prefetch-batches must be nonnegative")
     if args.benchmark is not None:
@@ -506,6 +539,7 @@ def main():
             TrainingMetrics(directory if args.metrics == "basic" else None, args.log_every,
                          device, start_step, consumed, args.preset, args.optimizer) as metrics:
         metrics.info["precision"] = precision
+        metrics.info["loss_chunk_size"] = args.loss_chunk_size
         metrics.info["prefetch_batches"] = args.prefetch_batches if manifest else 0
         metrics.info["grad_accum_steps"] = args.grad_accum_steps
         if args.metrics == "basic":
@@ -544,7 +578,8 @@ def main():
             if args.total_tokens:
                 scheduler.prepare(targets)
             lr = optimizer.param_groups[0]["lr"]
-            loss, norm = train_step(model, optimizer, group[0] if len(group) == 1 else group, precision, scaler)
+            loss, norm = train_step(model, optimizer, group[0] if len(group) == 1 else group,
+                                    precision, scaler, args.loss_chunk_size)
             if args.total_tokens:
                 scheduler.tokens += targets
             else:
@@ -577,7 +612,7 @@ def main():
                     manager.save(model, optimizer, scheduler, step, settings, scaler=scaler)
             if evaluate:
                 log_result("validation", validate(model, validation, args.seq_len, args.batch_size,
-                                                  args.eval_batches, precision))
+                                                  args.eval_batches, precision, args.loss_chunk_size))
             if sample:
                 for prompt in args.sample_prompt or ["The solar system consists of", "Water is important because"]:
                     text = generate(model, tokenizer, prompt, max_new_tokens=args.max_new_tokens,
