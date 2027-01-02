@@ -178,9 +178,36 @@ startup, idle time and storage. Use `PRESET=500m bash benchmark_sweep.sh`
 for a smaller comparison.
 
 The script runs nine independent AdamW benchmarks across sequence lengths
-512, 1024 and 2048. Each uses 65,536 targets per update for 500 updates,
-excluding the first 25 from throughput. Each configuration starts at the
-beginning and needs 32,768,000 targets when using the 100M-target shards.
+512, 1024 and 2048. Each starts at the beginning with 65,536 targets per
+full update. Set the number of updates per configuration with `--steps`.
+
+```bash
+GPU_HOURLY_USD=0.57 bash benchmark_sweep.sh --steps 50
+GPU_HOURLY_USD=0.57 bash benchmark_sweep.sh --profile 24gb --steps 50
+GPU_HOURLY_USD=4.39 bash benchmark_sweep.sh --profile 80gb --steps 500
+```
+
+Choose one command and use your actual hourly rate. The default `--profile auto`
+checks the current CUDA device for native BF16 support and total VRAM.
+It selects `24gb` from 22 to under 74 GiB and `80gb` from 74 GiB up,
+allowing for differences in reported capacity. Below 22 GiB, auto stops.
+Explicit profiles override memory selection. Free memory and model size
+still affect whether a run fits. The selected settings are saved in `sweep.txt`.
+
+| Sequence length | 24gb microbatch sizes | 80gb microbatch sizes |
+|---:|---:|---:|
+| 512 | 1, 2, 4 | 16, 32, 64 |
+| 1024 | 1, 2, 4 | 8, 16, 32 |
+| 2048 | 1, 2, 4 | 4, 8, 16 |
+
+Both profiles adjust gradient accumulation to maintain 65,536 targets per
+full update. GPUs without a known peak reference still report throughput
+and estimated TFLOPS, but MFU may be unavailable.
+
+The default is 50 steps. Throughput excludes the first 10% of updates rounded
+down, capped at 25. The log interval matches warmup with a minimum of one.
+At 50 steps this gives 45 measured updates, and at 500 it gives 475.
+
 Find logs and JSON summaries under `ROOT/benchmark-sweep/<run>/<configuration>/`.
 Failed configurations leave a run.log. The sweep continues and exits nonzero
 if any configuration failed.
